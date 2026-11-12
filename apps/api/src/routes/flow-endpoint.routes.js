@@ -10,6 +10,7 @@ import {
     getDecryptedFlowPublicKey,
 } from '../services/flow-s3-key.service.js';
 import { chatEventBus } from '../services/event-bus.service.js';
+import { sendFlowSubmissionEmails } from '../services/email.service.js';
 
 const router = Router();
 
@@ -265,99 +266,129 @@ async function handleFlowPost(req, res) {
                 console.log('[Flow Endpoint] Verified credentials for:', email);
 
                 try {
+                    const flowInclude = { owner: { select: { email: true, name: true } } };
                     let flow = null;
-                    if (flowToken) {
+                    if (flowToken && String(flowToken) !== 'unused') {
                         const tokenMatch = String(flowToken).match(/flow_(\d+)_/);
-                        const metaFlowId = tokenMatch ? tokenMatch[1] : null;
+                        const metaFlowId = tokenMatch ? tokenMatch[1] : String(flowToken);
                         if (metaFlowId) {
                             flow = await prisma.whatsAppFlow.findFirst({
                                 where: { metaFlowId },
+                                include: flowInclude,
                             });
                         }
                     }
                     if (!flow) {
                         flow = (await prisma.whatsAppFlow.findFirst({
                             where: { metaFlowId: '40259088117037729' },
+                            include: flowInclude,
                         })) || (await prisma.whatsAppFlow.findFirst({
                             orderBy: { updatedAt: 'desc' },
+                            include: flowInclude,
                         }));
                     }
 
                     if (flow) {
                         const submissionId = randomUUID();
+                        const submittedAt = new Date();
+                        const userPhone = data.phone || data.mobile || data.phoneNumber || data.phone_number;
+                        let contact = null;
+                        if (userPhone && flow.userId) {
+                            const cleanDigits = String(userPhone).replace(/\D/g, '');
+                            if (cleanDigits.length >= 7) {
+                                contact = await prisma.contact.findFirst({
+                                    where: {
+                                        userId: flow.userId,
+                                        phoneNumber: { contains: cleanDigits.slice(-10) },
+                                    },
+                                }).catch(() => null);
+                            }
+                        }
+
+                        const contactName =
+                            contact?.customName ||
+                            contact?.whatsappName ||
+                            data.name ||
+                            email ||
+                            null;
+                        const contactPhone = contact?.phoneNumber || userPhone || email || 'WhatsApp User';
+
                         await prisma.$executeRaw`
                             INSERT INTO "whatsapp_flow_submissions" (
                                 "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",
                                 "context_message_id", "contact_phone", "contact_name", "response_data", "submitted_at"
                             ) VALUES (
-                                ${submissionId}::uuid, ${flow.id}::uuid, ${flow.userId}, null,
+                                ${submissionId}::uuid, ${flow.id}::uuid, ${flow.userId}, ${contact?.id || null}::uuid,
                                 ${`flow_ep_${Date.now()}_${submissionId.slice(0, 8)}`}, null,
-                                ${data.phone || email || 'WhatsApp User'},
-                                ${data.name || email || null},
-                                ${JSON.stringify(data)}::jsonb, ${new Date()}
+                                ${contactPhone},
+                                ${contactName},
+                                ${JSON.stringify(data)}::jsonb, ${submittedAt}
                             )
                         `;
                         console.log('[Flow Endpoint] Recorded submission for flow:', flow.name, flow.id);
 
-                        // If user phone or contact is identified, insert chat message so it displays in chat
-                        const userPhone = data.phone || data.mobile || data.phoneNumber || data.phone_number;
-                        if (userPhone && flow.userId) {
+                        // Send Flow completion emails (non-blocking so endpoint stays fast for Meta)
+                        void sendFlowSubmissionEmails({
+                            flowName: flow.name,
+                            ownerEmail: flow.owner?.email,
+                            ownerName: flow.owner?.name,
+                            contactName,
+                            contactPhone,
+                            responseData: data,
+                            submittedAt,
+                        }).catch((emailErr) => {
+                            console.error('[Flow Endpoint] Failed to send submission email:', emailErr);
+                        });
+
+                        // If contact is identified, insert chat message so it displays in chat
+                        if (contact && flow.userId) {
                             try {
-                                const cleanDigits = String(userPhone).replace(/\D/g, '');
-                                const contact = await prisma.contact.findFirst({
-                                    where: {
-                                        userId: flow.userId,
-                                        phoneNumber: { contains: cleanDigits.slice(-10) },
-                                    },
-                                });
-                                if (contact) {
-                                    const msgId = `flow_ep_${Date.now()}_${submissionId.slice(0, 8)}`;
-                                    const entries = Object.entries(data).filter(([k]) => k !== 'flow_token' && k !== 'flowToken');
-                                    const content = '📋 Flow Submission:\n' + entries
-                                        .map(([k, v]) => `• ${k.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase())}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
-                                        .join('\n');
-                                    const mediaData = {
-                                        type: 'flow',
-                                        flow_submission: true,
-                                        flow_name: flow.name,
-                                        flow_id: flow.id,
-                                        response_data: data,
-                                    };
+                                const msgId = `flow_ep_${Date.now()}_${submissionId.slice(0, 8)}`;
+                                const entries = Object.entries(data).filter(([k]) => k !== 'flow_token' && k !== 'flowToken');
+                                const content = '📋 Flow Submission:\n' + entries
+                                    .map(([k, v]) => `• ${k.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase())}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+                                    .join('\n');
+                                const mediaData = {
+                                    type: 'flow',
+                                    flow_submission: true,
+                                    flow_name: flow.name,
+                                    flow_id: flow.id,
+                                    response_data: data,
+                                };
 
-                                    const savedMsg = await prisma.message.create({
-                                        data: {
-                                            id: msgId,
-                                            userId: flow.userId,
-                                            contactId: contact.id,
-                                            content,
-                                            timestamp: new Date(),
-                                            isSentByMe: false,
-                                            isRead: false,
-                                            messageType: 'flow',
-                                            status: 'DELIVERED',
-                                            deliveredAt: new Date(),
-                                            mediaData: JSON.stringify(mediaData),
-                                        },
-                                    });
-
-                                    chatEventBus.publishNewMessage({
+                                const savedMsg = await prisma.message.create({
+                                    data: {
+                                        id: msgId,
                                         userId: flow.userId,
                                         contactId: contact.id,
-                                        message: {
-                                            id: savedMsg.id,
-                                            sender_id: contact.phoneNumber,
-                                            receiver_id: flow.userId,
-                                            content: savedMsg.content,
-                                            timestamp: savedMsg.timestamp.toISOString(),
-                                            is_sent_by_me: false,
-                                            is_read: false,
-                                            message_type: 'flow',
-                                            media_data: JSON.stringify(mediaData),
-                                            status: 'delivered',
-                                        },
-                                    });
-                                    console.log('[Flow Endpoint] Real-time message created & published for contact:', contact.id);
-                                }
+                                        content,
+                                        timestamp: submittedAt,
+                                        isSentByMe: false,
+                                        isRead: false,
+                                        messageType: 'flow',
+                                        status: 'DELIVERED',
+                                        deliveredAt: submittedAt,
+                                        mediaData: JSON.stringify(mediaData),
+                                    },
+                                });
+
+                                chatEventBus.publishNewMessage({
+                                    userId: flow.userId,
+                                    contactId: contact.id,
+                                    message: {
+                                        id: savedMsg.id,
+                                        sender_id: contact.phoneNumber,
+                                        receiver_id: flow.userId,
+                                        content: savedMsg.content,
+                                        timestamp: savedMsg.timestamp.toISOString(),
+                                        is_sent_by_me: false,
+                                        is_read: false,
+                                        message_type: 'flow',
+                                        media_data: JSON.stringify(mediaData),
+                                        status: 'delivered',
+                                    },
+                                });
+                                console.log('[Flow Endpoint] Real-time message created & published for contact:', contact.id);
                             } catch (msgErr) {
                                 console.warn('[Flow Endpoint] Could not create chat message:', msgErr.message);
                             }

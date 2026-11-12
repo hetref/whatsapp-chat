@@ -114,6 +114,38 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
     }
     if (!flow) return null;
 
+    // If an Endpoint Flow already stored the rich data_exchange submission moments ago
+    // and Meta's terminal nfm_reply only carries flow_token, link contact details without duplicate email.
+    const hasFormFields = Object.keys(responseData).some(
+        (key) => key !== 'flow_token' && key !== 'flowToken'
+    );
+    if (!hasFormFields) {
+        const recentEndpointSubmission = await prisma.whatsAppFlowSubmission.findFirst({
+            where: {
+                flowId: flow.id,
+                userId,
+                whatsappMessageId: { startsWith: 'flow_ep_' },
+                submittedAt: { gte: new Date(Date.now() - 2 * 60 * 1000) },
+            },
+            orderBy: { submittedAt: 'desc' },
+            select: { id: true, contactId: true },
+        });
+        if (recentEndpointSubmission) {
+            if (!recentEndpointSubmission.contactId) {
+                await prisma.whatsAppFlowSubmission.update({
+                    where: { id: recentEndpointSubmission.id },
+                    data: {
+                        contactId: contact.id,
+                        contactPhone: contact.phoneNumber,
+                        contactName: contact.customName || contact.whatsappName || undefined,
+                        contextMessageId,
+                    },
+                }).catch(() => {});
+            }
+            return null;
+        }
+    }
+
     const insertedCount = await prisma.$executeRaw`
         INSERT INTO "whatsapp_flow_submissions" (
             "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",

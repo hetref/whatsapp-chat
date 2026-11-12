@@ -3,6 +3,10 @@ import { prisma } from '@/lib/prisma';
 import { downloadAndUploadToS3 } from '@/lib/aws-s3';
 import { incrementStorageUsed, checkSubscriptionActive } from '@/lib/plan-limits';
 import { getOrCreateUser } from '@/lib/user-sync';
+import {
+  formatFlowReplyForChat,
+  recordFlowSubmissionAndNotify,
+} from '@/lib/flows/flow-submission-webhook';
 
 export const runtime = 'nodejs';
 
@@ -56,6 +60,11 @@ interface WhatsAppMessage {
       id: string;
       title: string;
       description?: string;
+    };
+    nfm_reply?: {
+      name: string;
+      body: string;
+      response_json: string;
     };
   };
 }
@@ -307,8 +316,8 @@ async function getWhatsAppMediaUrl(
  */
 function processMessageContent(message: WhatsAppMessage) {
   let content = '';
-  const messageType = message.type;
-  let mediaData = null;
+  let messageType: string = message.type;
+  let mediaData: Record<string, any> | null = null;
 
   switch (message.type) {
     case 'text':
@@ -324,6 +333,11 @@ function processMessageContent(message: WhatsAppMessage) {
         content = message.interactive.button_reply.title;
       } else if (message.interactive?.list_reply?.title) {
         content = message.interactive.list_reply.title;
+      } else if (message.interactive?.nfm_reply) {
+        const flowReply = formatFlowReplyForChat(message.interactive.nfm_reply);
+        content = flowReply.content;
+        messageType = flowReply.messageType;
+        mediaData = flowReply.mediaData;
       } else {
         content = '[Interactive Response]';
       }
@@ -685,6 +699,21 @@ export async function POST(request: NextRequest) {
             });
           } catch (messageError: unknown) {
             console.error('[Webhook POST] Error storing message:', messageError);
+          }
+
+          if (message.interactive?.nfm_reply?.response_json) {
+            await recordFlowSubmissionAndNotify({
+              messageId: message.id,
+              contextId: (message as any).context?.id ? String((message as any).context.id) : null,
+              responseJson: message.interactive.nfm_reply.response_json,
+              businessOwnerId,
+              contactId: existingContact.id,
+              cleanPhone,
+              contactName: existingContact.whatsappName || (existingContact as any).customName || null,
+              messageTimestamp,
+            }).catch((flowErr) => {
+              console.error('[Webhook POST] Error storing/notifying flow submission:', flowErr);
+            });
           }
         }
       }

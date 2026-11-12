@@ -24,6 +24,9 @@ import {
   ChevronRight,
   MousePointerClick,
   Info,
+  Mail,
+  Send,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -70,6 +73,12 @@ type CombinedItem =
 
 interface ApiResponse {
   success: boolean;
+  emailNotifications?: {
+    configured: boolean;
+    ownerEmail: string | null;
+    submitterEnabled: boolean;
+    reason?: string;
+  };
   stats: {
     totalFlowSubmissions: number;
     totalTemplateResponses: number;
@@ -135,6 +144,42 @@ export default function SubmissionsDashboardPage() {
   const [selectedFlowId, setSelectedFlowId] = useState<string>("all");
   const [activeDetail, setActiveDetail] = useState<FlowSubmissionItem | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
+  const [sendingTestEmail, setSendingTestEmail] = useState(false);
+  const [testEmailFeedback, setTestEmailFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  const handleSendTestEmail = async () => {
+    setSendingTestEmail(true);
+    setTestEmailFeedback(null);
+    try {
+      const res = await fetch("/api/submissions/test-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setTestEmailFeedback({
+          type: "error",
+          text: json.error || "Failed to send test email.",
+        });
+      } else {
+        setTestEmailFeedback({
+          type: "success",
+          text: json.message || "Test email sent successfully!",
+        });
+      }
+    } catch {
+      setTestEmailFeedback({
+        type: "error",
+        text: "Network error while sending test email.",
+      });
+    } finally {
+      setSendingTestEmail(false);
+    }
+  };
 
   const fetchSubmissions = useCallback(async () => {
     setLoading(true);
@@ -316,6 +361,75 @@ export default function SubmissionsDashboardPage() {
           <p className="text-[11px] text-muted-foreground">Ready on WhatsApp</p>
         </div>
       </div>
+
+      {/* Email Notifications Status Bar */}
+      {data?.emailNotifications && (
+        <div
+          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border p-3.5 text-xs ${
+            data.emailNotifications.configured
+              ? "border-emerald-500/25 bg-emerald-500/5"
+              : "border-amber-500/30 bg-amber-500/5"
+          }`}
+        >
+          <div className="flex items-start sm:items-center gap-2.5">
+            {data.emailNotifications.configured ? (
+              <Mail className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+            )}
+            <div className="space-y-0.5">
+              <div className="font-semibold text-foreground flex items-center gap-2 flex-wrap">
+                <span>Flow Completion Email Alerts</span>
+                <Badge
+                  variant="outline"
+                  className={
+                    data.emailNotifications.configured
+                      ? "text-[10px] border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "text-[10px] border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                  }
+                >
+                  {data.emailNotifications.configured ? "Active" : "SMTP Required"}
+                </Badge>
+              </div>
+              <p className="text-muted-foreground">
+                {data.emailNotifications.configured
+                  ? `Automatically emails ${data.emailNotifications.ownerEmail || "your account email"}${
+                      data.emailNotifications.submitterEnabled
+                        ? " and sends a confirmation receipt to respondents when they provide an email."
+                        : "."
+                    }`
+                  : "Set SMTP_USER and SMTP_PASS in apps/api/.env and apps/web/.env to receive emails on every Flow completion."}
+              </p>
+              {testEmailFeedback && (
+                <p
+                  className={`font-medium pt-0.5 ${
+                    testEmailFeedback.type === "success"
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-destructive"
+                  }`}
+                >
+                  {testEmailFeedback.text}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void handleSendTestEmail()}
+            disabled={sendingTestEmail || !data.emailNotifications.configured}
+            className="h-8 text-xs gap-1.5 shrink-0 self-end sm:self-center"
+          >
+            {sendingTestEmail ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Send className="h-3.5 w-3.5" />
+            )}
+            <span>{sendingTestEmail ? "Sending..." : "Send Test Email"}</span>
+          </Button>
+        </div>
+      )}
 
       {/* Filter and Tab Bar */}
       <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">

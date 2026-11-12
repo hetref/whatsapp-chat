@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth-server";
 import { prisma } from "@/lib/prisma";
+import { getSmtpConfigStatus } from "@/lib/email";
 
 export const runtime = "nodejs";
 
@@ -157,8 +158,20 @@ export async function GET(request: NextRequest) {
     // Paginate combined list
     const paginatedAll = combinedAll.slice(offset, offset + limit);
 
+    const ownerUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true },
+    });
+    const smtpStatus = getSmtpConfigStatus();
+
     return NextResponse.json({
       success: true,
+      emailNotifications: {
+        configured: smtpStatus.configured,
+        ownerEmail: ownerUser?.email || null,
+        submitterEnabled: process.env.FLOW_SUBMITTER_EMAIL_ENABLED !== "false",
+        reason: smtpStatus.configured ? undefined : smtpStatus.reason,
+      },
       stats: {
         totalFlowSubmissions: flowTotalCount,
         totalTemplateResponses: templateResponsesRaw.length,
