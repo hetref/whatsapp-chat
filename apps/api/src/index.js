@@ -11,6 +11,8 @@ import razorpayRouter from './routes/razorpay.routes.js';
 import subscriptionRouter from './routes/subscription.routes.js';
 import wachatRouter from './routes/wachat.routes.js';
 import webhookRouter from './routes/webhook.routes.js';
+import { syncFlowEndpointsOnMeta } from './services/flow-s3-key.service.js';
+import { ensureFlowTunnel } from './services/flow-tunnel.service.js';
 
 const app = express();
 const { corsMiddleware, limiter, securityHeaders } = createSecurityMiddleware();
@@ -69,6 +71,12 @@ app.get('/db/health', async (_req, res) => {
 app.use(notFoundHandler);
 app.use(errorHandler);
 
-app.listen(port, () => {
+app.listen(port, async () => {
     console.log(`API running on http://localhost:${port}`);
+    // Auto-start background ngrok tunnel if in development & sync endpoint on Meta
+    if (process.env.NODE_ENV !== 'production') {
+        await ensureFlowTunnel(process.env.NGROK_DOMAIN, port).catch(() => {});
+    }
+    syncFlowEndpointsOnMeta().catch(() => {});
 });
+

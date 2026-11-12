@@ -129,6 +129,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
     if (insertedCount === 0) return null;
 
     return {
+        flowId: flow.id,
         flowName: flow.name,
         ownerEmail: flow.owner.email,
         ownerName: flow.owner.name,
@@ -567,14 +568,9 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                     content = '📋 Flow Submission Received';
                                 }
 
-                                messageType = 'flow';
-                                mediaData = {
-                                    type: 'flow',
-                                    flow_submission: true,
-                                    response_data: parsedResponse,
-                                };
+                                let submission = null;
                                 try {
-                                    const submission = await storeFlowSubmission({
+                                    submission = await storeFlowSubmission({
                                         message,
                                         userId: businessOwnerId,
                                         contact: existingContact,
@@ -590,6 +586,15 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 } catch (flowError) {
                                     console.error('[API Webhook Flow] Failed to store Flow submission:', flowError);
                                 }
+
+                                messageType = 'flow';
+                                mediaData = {
+                                    type: 'flow',
+                                    flow_submission: true,
+                                    response_data: parsedResponse,
+                                    flow_name: submission?.flowName || null,
+                                    flow_id: submission?.flowId || null,
+                                };
                             } else if (message.interactive?.button_reply?.title) {
                                 content = message.interactive.button_reply.title;
                                 messageType = 'text';

@@ -323,7 +323,7 @@ async function getWhatsAppMediaUrl(
  */
 function processMessageContent(message: WhatsAppMessage) {
   let content = '';
-  const messageType = message.type;
+  let messageType: string = message.type;
   let mediaData = null;
 
   switch (message.type) {
@@ -363,8 +363,10 @@ function processMessageContent(message: WhatsAppMessage) {
           content = nfm.body || 'Flow Completed';
         }
 
+        messageType = 'flow';
         mediaData = {
-          type: 'flow_response',
+          type: 'flow',
+          flow_submission: true,
           flow_token: (parsedData as any)?.flow_token,
           response_data: parsedData,
           raw_response: nfm.response_json,

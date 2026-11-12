@@ -14,6 +14,11 @@ import {
   FLOW_CATEGORIES,
   type FlowCategory,
 } from "@/lib/flows/flow-types";
+import {
+  generateFlowKeyPair,
+  uploadEncryptedFlowKeysToS3,
+  registerMetaPublicKey,
+} from "@/lib/flows/flow-s3-key";
 
 export const runtime = "nodejs";
 
@@ -43,7 +48,22 @@ export async function GET() {
             Array.isArray(metaData.data) ? metaData.data : [];
           const existingMetaIds = new Set(flows.map((f) => f.metaFlowId).filter(Boolean));
           for (const mf of metaFlowList) {
-            if (!existingMetaIds.has(mf.id)) {
+            const metaStatus = (mf.status || 'DRAFT').toUpperCase();
+            const existingFlow = flows.find((f) => f.metaFlowId === mf.id);
+
+            if (existingFlow) {
+              if (existingFlow.status !== metaStatus) {
+                existingFlow.status = metaStatus as any;
+                try {
+                  await prisma.whatsAppFlow.updateMany({
+                    where: { metaFlowId: mf.id, userId },
+                    data: { status: metaStatus as any },
+                  });
+                } catch (updateErr) {
+                  console.warn("[Flows GET] Failed to sync status for flow:", mf.id, updateErr);
+                }
+              }
+            } else if (!existingMetaIds.has(mf.id)) {
               try {
                 const created = await prisma.whatsAppFlow.create({
                   data: {
@@ -52,7 +72,7 @@ export async function GET() {
                     name: mf.name,
                     description: `Meta Flow (${mf.categories?.[0] || 'OTHER'})`,
                     category: (mf.categories?.[0] || 'OTHER') as FlowCategory,
-                    status: (mf.status || 'PUBLISHED') as any,
+                    status: metaStatus as any,
                     metaFlowId: mf.id,
                     flowJson: {},
                     screenConfig: { screens: [] },
@@ -78,7 +98,7 @@ export async function GET() {
                   name: mf.name,
                   description: `Meta Flow (${mf.categories?.[0] || 'OTHER'})`,
                   category: (mf.categories?.[0] || 'OTHER') as FlowCategory,
-                  status: (mf.status || 'PUBLISHED') as any,
+                  status: metaStatus as any,
                   metaFlowId: mf.id,
                   flowJson: {},
                   screenConfig: { screens: [] },
@@ -138,7 +158,12 @@ export async function POST(request: NextRequest) {
 
     const settings = await prisma.userSettings.findUnique({
       where: { id: userId },
-      select: { businessAccountId: true },
+      select: {
+        businessAccountId: true,
+        accessToken: true,
+        phoneNumberId: true,
+        apiVersion: true,
+      },
     });
     const flow = await createFlow({
       userId,
@@ -150,6 +175,34 @@ export async function POST(request: NextRequest) {
       flowJson: generateFlowJson(screenConfig),
       screenConfig,
     });
+
+    // Generate RSA-2048 key pair, register original public key on Meta, and store encrypted keys on S3
+    try {
+      const { privateKeyPem, publicKeyPem } = generateFlowKeyPair();
+
+      if (settings?.accessToken && settings?.phoneNumberId) {
+        try {
+          await registerMetaPublicKey({
+            accessToken: settings.accessToken,
+            phoneNumberId: settings.phoneNumberId,
+            apiVersion: settings.apiVersion || "v23.0",
+            publicKeyPem,
+          });
+        } catch (metaErr) {
+          console.warn("[Flows POST] Meta public key registration warning:", metaErr);
+        }
+      }
+
+      await uploadEncryptedFlowKeysToS3({
+        userId,
+        flowId: flow.id,
+        privateKeyPem,
+        publicKeyPem,
+      });
+    } catch (keyErr) {
+      console.error("[Flows POST] Failed to upload encrypted keys to S3:", keyErr);
+    }
+
     return NextResponse.json({ success: true, data: flow }, { status: 201 });
   } catch (error) {
     console.error("[Flows POST] Failed to create flow:", error);

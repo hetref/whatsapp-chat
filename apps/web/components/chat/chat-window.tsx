@@ -3,10 +3,11 @@
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ArrowLeft, Send, MessageCircle, Loader2, X, Download, FileText, Image as ImageIcon, Play, Pause, Volume2, Paperclip, MessageSquare, Users, AlertTriangle, Plus, ShieldCheck, Info, CheckCheck, Clock } from "lucide-react";
+import { ArrowLeft, Send, MessageCircle, Loader2, X, Download, FileText, Image as ImageIcon, Play, Pause, Volume2, Paperclip, MessageSquare, Users, AlertTriangle, Plus, ShieldCheck, Info, CheckCheck, Clock, ClipboardCheck, Workflow, ExternalLink } from "lucide-react";
 import LogoIcon from "@/components/logo-icon";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import Image from "next/image";
+import Link from "next/link";
 import { MediaUpload } from "./media-upload";
 import { UserInfoDialog } from "./user-info-dialog";
 import { TemplateSelector } from "./template-selector";
@@ -102,6 +103,11 @@ interface MediaData {
     url?: string;
     phone_number?: string;
   }>;
+  flow_submission?: boolean;
+  flow_name?: string;
+  flow_id?: string;
+  flow_token?: string;
+  response_data?: Record<string, unknown> | null;
 }
 
 interface MediaFile {
@@ -899,6 +905,115 @@ export function ChatWindow({
       );
     };
 
+    const renderFlowMessage = () => {
+      let fields: Array<{ label: string; value: string }> = [];
+
+      let rawResponseData = mediaData?.response_data;
+      if (!rawResponseData && mediaData && typeof mediaData === 'object') {
+        rawResponseData = (mediaData as any).responseData || (mediaData as any).data;
+      }
+
+      if (rawResponseData && typeof rawResponseData === 'object' && !Array.isArray(rawResponseData)) {
+        fields = Object.entries(rawResponseData)
+          .filter(([k]) => k !== 'flow_token' && k !== 'flowToken' && k !== 'version' && k !== 'action')
+          .map(([k, v]) => ({
+            label: k.replace(/_/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase()),
+            value: typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v ?? ''),
+          }));
+      }
+
+      // Fallback parsing from message.content if fields are empty
+      if (fields.length === 0 && message.content) {
+        const lines = message.content.split('\n');
+        for (const line of lines) {
+          const match = line.match(/^[•\-*]?\s*([^:]+):\s*(.+)$/);
+          if (match && !match[1].toLowerCase().includes('flow submission')) {
+            fields.push({
+              label: match[1].trim(),
+              value: match[2].trim(),
+            });
+          }
+        }
+      }
+
+      const flowTitle = mediaData?.flow_name || (mediaData as any)?.flowName || 'WhatsApp Flow';
+      const flowSubmissionsHref = mediaData?.flow_id
+        ? `/protected/flows/${mediaData.flow_id}/submissions`
+        : '/protected/flows';
+
+      return (
+        <div className={`${baseClasses} select-text w-full max-w-[380px] sm:max-w-[420px] p-0 overflow-hidden border shadow-sm ${
+          isOwn
+            ? 'border-emerald-600/30 bg-[#1E3E2B]'
+            : 'border-emerald-500/25 bg-white dark:bg-[#151D18]'
+        }`}>
+          {/* Header */}
+          <div className={`px-4 py-3 flex items-center justify-between border-b ${
+            isOwn
+              ? 'bg-black/25 border-white/10'
+              : 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-500/20'
+          }`}>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 shrink-0">
+                <ClipboardCheck className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                    Flow Completed
+                  </span>
+                </div>
+                <h4 className="text-xs sm:text-sm font-semibold leading-tight line-clamp-1 text-foreground">
+                  {flowTitle}
+                </h4>
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 shrink-0">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+              Submitted
+            </span>
+          </div>
+
+          {/* Submitted Form Fields Container */}
+          <div className="p-3.5 space-y-2.5">
+            {fields.length > 0 ? (
+              <div className="rounded-xl border border-stone-200/70 dark:border-stone-800/80 bg-stone-50/70 dark:bg-black/25 p-3 space-y-2">
+                {fields.map((f, idx) => (
+                  <div key={idx} className="flex flex-col border-b border-stone-200/40 dark:border-stone-800/40 pb-1.5 last:border-b-0 last:pb-0">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      {f.label}
+                    </span>
+                    <span className="text-xs sm:text-sm font-medium text-foreground break-words mt-0.5">
+                      {f.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-stone-200/70 dark:border-stone-800/80 bg-stone-50/70 dark:bg-black/25 p-3 text-xs leading-relaxed opacity-90 text-foreground">
+                {message.content || 'Customer completed the WhatsApp Flow.'}
+              </div>
+            )}
+
+            {/* View Submissions Link */}
+            <Link
+              href={flowSubmissionsHref}
+              className="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 transition-all border border-emerald-500/20 active:scale-98"
+            >
+              <Workflow className="h-3.5 w-3.5" />
+              <span>View in Flow Submissions</span>
+              <ExternalLink className="h-2.5 w-2.5 opacity-70 ml-0.5" />
+            </Link>
+          </div>
+
+          {/* Timestamp & Status Footer */}
+          <div className="px-3.5 pb-2.5">
+            {renderStatusFooter()}
+          </div>
+        </div>
+      );
+    };
+
     switch (messageType) {
       case 'image':
         const currentImageUrl = mediaUrls[message.id];
@@ -1375,7 +1490,22 @@ export function ChatWindow({
           </div>
         );
 
-      default:
+      case 'flow': {
+        return renderFlowMessage();
+      }
+
+      default: {
+        const isFlowMessage =
+          messageType === 'flow' ||
+          Boolean(mediaData?.flow_submission) ||
+          mediaData?.type === 'flow' ||
+          mediaData?.type === 'flow_response' ||
+          (typeof message.content === 'string' && message.content.startsWith('📋 Flow Submission'));
+
+        if (isFlowMessage) {
+          return renderFlowMessage();
+        }
+
         // Text message or fallback
         const isOptimistic = message.id.startsWith('optimistic_');
         const isButtonReply = message.content?.trim() === '[button]' || message.content?.trim().startsWith('[button]');
@@ -1467,6 +1597,7 @@ export function ChatWindow({
             {renderStatusFooter()}
           </div>
         );
+      }
     }
   };
 

@@ -26,6 +26,7 @@ import {
   BadgeCheck,
   Phone,
   GitBranch,
+  ClipboardList,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -64,6 +65,13 @@ const navItems = [
     path: "/protected/flows",
     icon: GitBranch,
     description: "Build WhatsApp Flows",
+    requiresFeature: null as string | null,
+  },
+  {
+    name: "Submissions",
+    path: "/protected/submissions",
+    icon: ClipboardList,
+    description: "Flow & template responses",
     requiresFeature: null as string | null,
   },
   {

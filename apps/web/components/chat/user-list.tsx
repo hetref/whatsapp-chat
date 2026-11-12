@@ -197,6 +197,8 @@ export function UserList({
           return `${prefix}📄 Document`;
         case 'template':
           return `${prefix}📋 Template: ${user.last_message_template_name || 'Message'}`;
+        case 'flow':
+          return `${prefix}📋 Flow Completed`;
         default:
           return `${prefix}📎 Media`;
       }
