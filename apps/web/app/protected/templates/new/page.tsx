@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { MediaUpload } from "@/components/chat/media-upload";
+import { MediaUpload, type MediaFile } from "@/components/chat/media-upload";
 import FlowPreview from "@/components/flows/flow-preview";
 import LogoIcon from "@/components/logo-icon";
 import { cn } from "@/lib/utils";
@@ -147,7 +147,7 @@ export default function NewTemplatePage() {
     previewUrl?: string;
   } | null>(null);
 
-  const handleSelectHeaderMedia = async (mediaFiles: any[]) => {
+  const handleSelectHeaderMedia = async (mediaFiles: MediaFile[]) => {
     if (mediaFiles.length === 0) return;
     const mf = mediaFiles[0];
 
@@ -162,16 +162,16 @@ export default function NewTemplatePage() {
         const previewUrl = urlData.urls?.[mf.id];
         setSelectedHeaderMedia({
           s3Key: mf.s3Key,
-          fileName: mf.file?.name || mf.fileName,
-          mimeType: mf.s3MimeType || mf.file?.type || mf.mimeType,
+          fileName: mf.file?.name || 'media',
+          mimeType: mf.s3MimeType || mf.file?.type || 'application/octet-stream',
           previewUrl: previewUrl || undefined,
         });
       } catch (error) {
         console.error('Error fetching preview URL:', error);
         setSelectedHeaderMedia({
           s3Key: mf.s3Key,
-          fileName: mf.file?.name || mf.fileName,
-          mimeType: mf.s3MimeType || mf.file?.type || mf.mimeType,
+          fileName: mf.file?.name || 'media',
+          mimeType: mf.s3MimeType || mf.file?.type || 'application/octet-stream',
         });
       }
     } else {
@@ -1556,6 +1556,11 @@ export default function NewTemplatePage() {
                   <div className="py-12 flex flex-col items-center justify-center text-xs text-stone-500">
                     <Loader2 className="size-5 animate-spin text-[#2D583F] mb-2" />
                     <span>Loading published flows...</span>
+                  </div>
+                ) : flowsError ? (
+                  <div className="py-10 text-center space-y-2 text-xs text-red-600 dark:text-red-400">
+                    <AlertCircle className="size-6 mx-auto" />
+                    <p>{flowsError}</p>
                   </div>
                 ) : publishedFlows.length === 0 ? (
                   <div className="py-10 text-center space-y-3">

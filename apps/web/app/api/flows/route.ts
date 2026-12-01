@@ -13,6 +13,7 @@ import {
   createDefaultFlowConfig,
   FLOW_CATEGORIES,
   type FlowCategory,
+  type FlowStatus,
 } from "@/lib/flows/flow-types";
 
 export const runtime = "nodejs";
@@ -44,47 +45,90 @@ export async function GET() {
           const existingMetaIds = new Set(flows.map((f) => f.metaFlowId).filter(Boolean));
           for (const mf of metaFlowList) {
             if (!existingMetaIds.has(mf.id)) {
+              const normalizedStatus: FlowStatus =
+                mf.status === "DRAFT"
+                  ? "DRAFT"
+                  : mf.status === "DEPRECATED"
+                    ? "DEPRECATED"
+                    : "PUBLISHED";
+              const safeName = String(mf.name || "Meta Flow").slice(0, 60);
+              const safeCategory = String(mf.categories?.[0] || "OTHER").slice(0, 32) as FlowCategory;
+              const fallbackFlow = {
+                id: mf.id,
+                name: safeName,
+                description: `Meta Flow (${safeCategory})`,
+                category: safeCategory,
+                status: normalizedStatus,
+                metaFlowId: mf.id,
+                flowJson: {},
+                screenConfig: { screens: [] },
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              };
+              const toStoredFlow = (record: {
+                id: string;
+                name: string;
+                description: string | null;
+                category: string;
+                status: string;
+                metaFlowId: string | null;
+                flowJson: unknown;
+                screenConfig: unknown;
+                createdAt: Date;
+                updatedAt: Date;
+              }) => ({
+                id: record.id,
+                name: record.name,
+                description: record.description,
+                category: record.category as FlowCategory,
+                status: record.status as FlowStatus,
+                metaFlowId: record.metaFlowId,
+                flowJson: isRecord(record.flowJson) ? record.flowJson : {},
+                screenConfig: isFlowBuilderConfig(record.screenConfig)
+                  ? record.screenConfig
+                  : { screens: [] },
+                createdAt: record.createdAt.toISOString(),
+                updatedAt: record.updatedAt.toISOString(),
+              });
+
               try {
+                // meta_flow_id has a global unique constraint; avoid triggering P2002 if already synced
+                const existingGlobal = await prisma.whatsAppFlow.findUnique({
+                  where: { metaFlowId: mf.id },
+                });
+                if (existingGlobal) {
+                  flows.push(existingGlobal.userId === userId ? toStoredFlow(existingGlobal) : fallbackFlow);
+                  existingMetaIds.add(mf.id);
+                  continue;
+                }
+
                 const created = await prisma.whatsAppFlow.create({
                   data: {
                     userId,
                     businessAccountId: settings.businessAccountId,
-                    name: mf.name,
-                    description: `Meta Flow (${mf.categories?.[0] || 'OTHER'})`,
-                    category: (mf.categories?.[0] || 'OTHER') as FlowCategory,
-                    status: (mf.status || 'PUBLISHED') as any,
+                    name: safeName,
+                    description: `Meta Flow (${safeCategory})`,
+                    category: safeCategory,
+                    status: normalizedStatus,
                     metaFlowId: mf.id,
                     flowJson: {},
                     screenConfig: { screens: [] },
                   },
                 });
-                flows.push({
-                  id: created.id,
-                  name: created.name,
-                  description: created.description,
-                  category: created.category as FlowCategory,
-                  status: created.status as any,
-                  metaFlowId: created.metaFlowId,
-                  flowJson: created.flowJson as any,
-                  screenConfig: created.screenConfig as any,
-                  createdAt: created.createdAt.toISOString(),
-                  updatedAt: created.updatedAt.toISOString(),
-                });
+                flows.push(toStoredFlow(created));
                 existingMetaIds.add(mf.id);
               } catch (createErr) {
-                console.warn("[Flows GET] Failed to auto-sync Meta flow into DB:", createErr);
-                flows.push({
-                  id: mf.id,
-                  name: mf.name,
-                  description: `Meta Flow (${mf.categories?.[0] || 'OTHER'})`,
-                  category: (mf.categories?.[0] || 'OTHER') as FlowCategory,
-                  status: (mf.status || 'PUBLISHED') as any,
-                  metaFlowId: mf.id,
-                  flowJson: {},
-                  screenConfig: { screens: [] },
-                  createdAt: new Date().toISOString(),
-                  updatedAt: new Date().toISOString(),
-                });
+                // Handle concurrent GET /api/flows race condition on meta_flow_id
+                const racedRecord = await prisma.whatsAppFlow
+                  .findUnique({ where: { metaFlowId: mf.id } })
+                  .catch(() => null);
+                if (racedRecord && racedRecord.userId === userId) {
+                  flows.push(toStoredFlow(racedRecord));
+                } else {
+                  console.warn("[Flows GET] Failed to auto-sync Meta flow into DB:", createErr);
+                  flows.push(fallbackFlow);
+                }
+                existingMetaIds.add(mf.id);
               }
             }
           }

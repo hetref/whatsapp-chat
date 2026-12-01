@@ -24,7 +24,6 @@ import {
   X,
   User as UserIcon,
   BadgeCheck,
-  Phone,
   GitBranch,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -109,7 +108,6 @@ export default function ProtectedLayout({
   children: React.ReactNode;
 }) {
   const { data: session, isPending } = authClient.useSession();
-  const userId = session?.user?.id;
   const router = useRouter();
   const pathname = usePathname();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);

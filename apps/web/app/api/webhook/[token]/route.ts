@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { randomUUID } from 'node:crypto';
-import { prisma } from '@/lib/prisma';
+import { Prisma, prisma } from '@/lib/prisma';
 import { downloadAndUploadToS3 } from '@/lib/aws-s3';
 import { incrementStorageUsed, checkSubscriptionActive } from '@/lib/plan-limits';
 import { getOrCreateUser } from '@/lib/user-sync';
@@ -34,6 +34,9 @@ interface WhatsAppMessage {
   from: string;
   timestamp: string;
   type: 'text' | 'image' | 'document' | 'audio' | 'video' | 'sticker' | 'reaction' | 'button' | 'interactive';
+  context?: {
+    id?: string;
+  };
   text?: {
     body: string;
   };
@@ -77,7 +80,7 @@ function normalizeReactions(raw: unknown): Array<{ emoji: string; from: string; 
     }
   }
   if (Array.isArray(list)) {
-    return (list as any[])
+    return (list as Array<{ emoji?: unknown; from?: unknown; timestamp?: unknown }>)
       .map((entry) => ({
         emoji: String(entry?.emoji || ''),
         from: String(entry?.from || ''),
@@ -140,7 +143,19 @@ const STATUS_RANK: Record<string, number> = {
   FAILED: 5,
 };
 
-async function processStatusUpdate(statusItem: any) {
+interface WebhookStatusItem {
+  id?: string;
+  status?: string;
+  timestamp?: string;
+  errors?: Array<{
+    code?: number;
+    title?: string;
+    message?: string;
+    error_data?: { details?: string };
+  }>;
+}
+
+async function processStatusUpdate(statusItem: WebhookStatusItem) {
   const messageId = statusItem?.id;
   const rawStatus = statusItem?.status;
   const timestampSec = statusItem?.timestamp ? parseInt(statusItem.timestamp, 10) : null;
@@ -167,7 +182,7 @@ async function processStatusUpdate(statusItem: any) {
     return;
   }
 
-  const updateData: any = {};
+  const updateData: Prisma.MessageUpdateInput = {};
   if (targetStatus === 'FAILED') {
     updateData.status = 'FAILED';
     if (Array.isArray(statusItem.errors) && statusItem.errors.length > 0) {
@@ -365,7 +380,7 @@ function processMessageContent(message: WhatsAppMessage) {
 
         mediaData = {
           type: 'flow_response',
-          flow_token: (parsedData as any)?.flow_token,
+          flow_token: typeof parsedData?.flow_token === 'string' ? parsedData.flow_token : undefined,
           response_data: parsedData,
           raw_response: nfm.response_json,
         };
@@ -716,12 +731,15 @@ export async function POST(
           // Store flow submission record if message contains flow response
           if (message.interactive?.nfm_reply?.response_json) {
             try {
-              let parsedData: any = null;
+              let parsedData: Record<string, unknown> | null = null;
               try {
-                parsedData = JSON.parse(message.interactive.nfm_reply.response_json);
+                const parsed: unknown = JSON.parse(message.interactive.nfm_reply.response_json);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  parsedData = parsed as Record<string, unknown>;
+                }
               } catch {}
 
-              if (parsedData && typeof parsedData === 'object') {
+              if (parsedData) {
                 const flowToken = typeof parsedData.flow_token === 'string' ? parsedData.flow_token : null;
 
                 // Find matching flow in whatsapp_flows
@@ -736,19 +754,24 @@ export async function POST(
                 }
 
                 // If context message ID exists, try finding flow from that message
-                if (!matchedFlow && (message as any).context?.id) {
+                if (!matchedFlow && message.context?.id) {
                   const originatingMsg = await prisma.message.findFirst({
-                    where: { id: String((message as any).context.id), userId: businessOwnerId },
+                    where: { id: String(message.context.id), userId: businessOwnerId },
                     select: { mediaData: true },
                   });
                   if (originatingMsg?.mediaData) {
                     try {
                       const parsedMedia = typeof originatingMsg.mediaData === 'string'
-                        ? JSON.parse(originatingMsg.mediaData)
-                        : (originatingMsg.mediaData as Record<string, any>);
-                      const flowButtons = Array.isArray(parsedMedia?.buttons)
-                        ? parsedMedia.buttons.filter((b: any) => String(b?.type || '').toUpperCase() === 'FLOW' && b.flow_id)
-                        : [];
+                        ? (JSON.parse(originatingMsg.mediaData) as Record<string, unknown>)
+                        : (originatingMsg.mediaData as Record<string, unknown>);
+                      const rawButtons = Array.isArray(parsedMedia?.buttons) ? parsedMedia.buttons : [];
+                      const flowButtons = rawButtons.filter(
+                        (b): b is { type?: string; flow_id?: string | number } =>
+                          typeof b === 'object' &&
+                          b !== null &&
+                          String((b as { type?: unknown }).type || '').toUpperCase() === 'FLOW' &&
+                          Boolean((b as { flow_id?: unknown }).flow_id)
+                      );
                       if (flowButtons.length > 0) {
                         matchedFlow = await prisma.whatsAppFlow.findFirst({
                           where: { userId: businessOwnerId, metaFlowId: String(flowButtons[0].flow_id) },
@@ -775,8 +798,8 @@ export async function POST(
                       "context_message_id", "contact_phone", "contact_name", "response_data", "submitted_at"
                     ) VALUES (
                       ${randomUUID()}::uuid, ${matchedFlow.id}::uuid, ${businessOwnerId}, ${existingContact.id}::uuid,
-                      ${String(message.id)}, ${(message as any).context?.id ? String((message as any).context.id) : null},
-                      ${cleanPhone}, ${existingContact.whatsappName || (existingContact as any).customName || null},
+                      ${String(message.id)}, ${message.context?.id ? String(message.context.id) : null},
+                      ${cleanPhone}, ${existingContact.whatsappName || existingContact.customName || null},
                       ${JSON.stringify(parsedData)}::jsonb, ${new Date(messageTimestamp)}
                     )
                     ON CONFLICT ("whatsapp_message_id") DO NOTHING

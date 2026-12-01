@@ -119,7 +119,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
             "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",
             "context_message_id", "contact_phone", "contact_name", "response_data", "submitted_at"
         ) VALUES (
-            ${randomUUID()}::uuid, ${flow.id}, ${userId}, ${contact.id},
+            ${randomUUID()}::uuid, ${flow.id}::uuid, ${userId}, ${contact.id}::uuid,
             ${String(message.id)}, ${contextMessageId}, ${contact.phoneNumber},
             ${contact.customName || contact.whatsappName || null},
             ${JSON.stringify(responseData)}::jsonb, ${submittedAt}

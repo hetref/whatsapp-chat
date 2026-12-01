@@ -1,4 +1,15 @@
-import { PrismaClient } from '@prisma/client';
+import prismaClientPkg from '@prisma/client';
+
+const {
+    PrismaClient,
+    Prisma,
+    $Enums,
+    PlanTier,
+    MessageStatus,
+    SubscriptionStatus,
+    PaymentStatus,
+    WhatsAppFlowStatus,
+} = prismaClientPkg;
 
 const globalForPrisma = globalThis;
 
@@ -10,5 +21,14 @@ if (process.env.NODE_ENV !== 'production') {
     globalForPrisma.__repoPrisma = prisma;
 }
 
-export * from '@prisma/client';
+export {
+    PrismaClient,
+    Prisma,
+    $Enums,
+    PlanTier,
+    MessageStatus,
+    SubscriptionStatus,
+    PaymentStatus,
+    WhatsAppFlowStatus,
+};
 export default prisma;

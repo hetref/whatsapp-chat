@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { AlertCircle, Settings } from "lucide-react";
 import Link from "next/link";
 import { useSubscriptionStatus } from "@/components/subscription-guard";
+import type { BroadcastRecipient, BroadcastStats } from "@/components/chat/broadcast-info-dialog";
 
 interface ChatUser {
   id: string;
@@ -46,8 +47,8 @@ interface Message {
   delivered_at?: string | null;
   read_at?: string | null;
   error_message?: string | null;
-  broadcast_stats?: any;
-  recipients?: any[];
+  broadcast_stats?: BroadcastStats | null;
+  recipients?: BroadcastRecipient[] | null;
 }
 
 interface ConversationApi {

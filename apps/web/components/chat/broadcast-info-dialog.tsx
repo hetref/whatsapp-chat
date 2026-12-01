@@ -15,7 +15,6 @@ import {
   CheckCheck,
   AlertCircle,
   Phone,
-  Clock,
   Eye,
   Radio,
   Search,
@@ -209,7 +208,7 @@ export const BroadcastInfoDialog: React.FC<BroadcastInfoDialogProps> = ({
           {/* Message content preview snippet */}
           {messageContent && (
             <div className="mt-3 p-2.5 bg-background border border-stone-200/80 dark:border-stone-800/80 rounded-xl text-xs text-foreground/80 line-clamp-2 italic">
-              "{messageContent}"
+              &ldquo;{messageContent}&rdquo;
             </div>
           )}
 

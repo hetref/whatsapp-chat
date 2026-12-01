@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth-server";
 import { prisma } from "@/lib/prisma";
 import { isWhatsAppSetupComplete } from "@/lib/whatsapp-setup";
+import type { FlowStatus } from "@/lib/flows/flow-types";
 
 export const runtime = "nodejs";
 
@@ -48,21 +49,44 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
             `https://graph.facebook.com/${apiVer}/${id}?fields=id,name,categories,status&access_token=${settings.accessToken}`
           );
           if (metaRes.ok) {
-            const metaFlow = await metaRes.json();
-            const created = await prisma.whatsAppFlow.create({
-              data: {
-                userId,
-                businessAccountId: settings.businessAccountId,
-                name: metaFlow.name || "Meta Flow",
-                description: `Meta Flow (${metaFlow.categories?.[0] || "OTHER"})`,
-                category: (metaFlow.categories?.[0] || "OTHER") as any,
-                status: (metaFlow.status || "PUBLISHED") as any,
-                metaFlowId: String(metaFlow.id),
-                flowJson: {},
-                screenConfig: { screens: [] },
-              },
+            const metaFlow = (await metaRes.json()) as {
+              id?: string | number;
+              name?: string;
+              categories?: string[];
+              status?: string;
+            };
+            const normalizedStatus: FlowStatus =
+              metaFlow.status === "DRAFT"
+                ? "DRAFT"
+                : metaFlow.status === "DEPRECATED"
+                  ? "DEPRECATED"
+                  : "PUBLISHED";
+            const metaFlowId = String(metaFlow.id);
+            const existingGlobal = await prisma.whatsAppFlow.findUnique({
+              where: { metaFlowId },
+              select: { id: true, name: true, userId: true },
             });
-            flow = { id: created.id, name: created.name };
+            if (existingGlobal) {
+              if (existingGlobal.userId === userId) {
+                flow = { id: existingGlobal.id, name: existingGlobal.name };
+              }
+            } else {
+              const safeCategory = String(metaFlow.categories?.[0] || "OTHER").slice(0, 32);
+              const created = await prisma.whatsAppFlow.create({
+                data: {
+                  userId,
+                  businessAccountId: settings.businessAccountId,
+                  name: String(metaFlow.name || "Meta Flow").slice(0, 60),
+                  description: `Meta Flow (${safeCategory})`,
+                  category: safeCategory,
+                  status: normalizedStatus,
+                  metaFlowId,
+                  flowJson: {},
+                  screenConfig: { screens: [] },
+                },
+              });
+              flow = { id: created.id, name: created.name };
+            }
           }
         }
       } catch (syncErr) {

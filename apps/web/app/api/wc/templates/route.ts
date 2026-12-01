@@ -231,17 +231,12 @@ export async function POST(request: NextRequest) {
             });
 
             let errorMessage = 'Failed to create template';
-            let errorTitle = 'Template Creation Failed';
 
             if (responseData?.error) {
                 if (responseData.error.error_user_msg) {
                     errorMessage = responseData.error.error_user_msg;
                 } else if (responseData.error.message) {
                     errorMessage = responseData.error.message;
-                }
-
-                if (responseData.error.error_user_title) {
-                    errorTitle = responseData.error.error_user_title;
                 }
             }
 

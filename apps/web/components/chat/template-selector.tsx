@@ -110,7 +110,6 @@ export function TemplateSelector({
   onClose,
   onSendTemplate,
   selectedUser,
-  whatsappAccessToken,
 }: TemplateSelectorProps) {
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
   const [filteredTemplates, setFilteredTemplates] = useState<WhatsAppTemplate[]>([]);
@@ -285,7 +284,7 @@ export function TemplateSelector({
         }),
       });
       const responseText = await res.text();
-      let data: any = {};
+      let data: { error?: string; details?: { error?: { message?: string } } } = {};
       try {
         data = JSON.parse(responseText);
       } catch {
