@@ -14,6 +14,7 @@ import { TemplateSelector } from "./template-selector";
 import { MessageStatusIcon } from "./message-status-icon";
 import { BroadcastInfoDialog, BroadcastRecipient, BroadcastStats } from "./broadcast-info-dialog";
 import { EmojiReactionPicker } from "./emoji-reaction-picker";
+import type { RealtimeUiStatus } from "@/hooks/use-conversation-realtime";
 
 // Template interfaces
 interface TemplateComponent {
@@ -137,6 +138,7 @@ interface ChatWindowProps {
   messagingDisabled?: boolean;
   messagingDisabledReason?: string | null;
   whatsappAccessToken?: string | null;
+  realtimeStatus?: RealtimeUiStatus;
 }
 
 export function ChatWindow({
@@ -153,9 +155,21 @@ export function ChatWindow({
   broadcastGroupName,
   messagingDisabled = false,
   messagingDisabledReason = null,
-  whatsappAccessToken,
+  whatsappAccessToken = null,
+  realtimeStatus = "idle",
 }: ChatWindowProps) {
   const [messageInput, setMessageInput] = useState("");
+
+  const isWindowOpen = (() => {
+    if (broadcastGroupName) return true;
+    const lastIncoming = [...messages]
+      .reverse()
+      .find((m) => !m.is_sent_by_me && (m.timestamp || (m as { created_at?: string }).created_at));
+    const ts = lastIncoming?.timestamp || (lastIncoming as { created_at?: string } | undefined)?.created_at;
+    if (!ts) return false;
+    const elapsedMs = Date.now() - new Date(ts).getTime();
+    return elapsedMs >= 0 && elapsedMs < 24 * 60 * 60 * 1000;
+  })();
   const [playingAudio, setPlayingAudio] = useState<string | null>(null);
   const [processingMedia, setProcessingMedia] = useState<Set<string>>(new Set());
   const [mediaUrls, setMediaUrls] = useState<{ [key: string]: string }>({});
@@ -1705,6 +1719,35 @@ export function ChatWindow({
                 <span className="text-[11px] font-semibold bg-[#5F7C65]/10 text-[#2D583F] dark:text-[#8EAE95] border border-[#5F7C65]/20 px-2 py-0.5 rounded-full">
                   Broadcast
                 </span>
+                {realtimeStatus !== 'idle' && (
+                  <span
+                    className={`inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full border ${
+                      realtimeStatus === 'connected'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60'
+                        : realtimeStatus === 'error'
+                        ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800/60'
+                        : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
+                    }`}
+                    title={`Realtime connection: ${realtimeStatus}`}
+                  >
+                    <span
+                      className={`size-1.5 rounded-full ${
+                        realtimeStatus === 'connected'
+                          ? 'bg-emerald-500'
+                          : realtimeStatus === 'error'
+                          ? 'bg-red-500'
+                          : 'bg-amber-500 animate-pulse'
+                      }`}
+                    />
+                    {realtimeStatus === 'connected'
+                      ? 'Live'
+                      : realtimeStatus === 'error'
+                      ? 'Offline'
+                      : realtimeStatus === 'disconnected'
+                      ? 'Reconnecting'
+                      : 'Connecting'}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-stone-500 dark:text-stone-400 truncate mt-0.5">
                 {isLoading ? (
@@ -1748,8 +1791,35 @@ export function ChatWindow({
                     </span>
                   ) : (
                     <>
-                      <span className="size-1.5 rounded-full bg-[#5F7C65] animate-pulse shrink-0" />
+                      <span
+                        className={`size-1.5 rounded-full shrink-0 ${
+                          realtimeStatus === 'connected'
+                            ? 'bg-emerald-500'
+                            : realtimeStatus === 'error'
+                            ? 'bg-red-500'
+                            : 'bg-amber-500 animate-pulse'
+                        }`}
+                      />
                       <span className="font-mono">Last active {formatTime(selectedUser.last_active)}</span>
+                      {realtimeStatus !== 'idle' && (
+                        <span
+                          className={`text-[10px] font-medium px-1.5 py-0 rounded-full border ${
+                            realtimeStatus === 'connected'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60'
+                              : realtimeStatus === 'error'
+                              ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800/60'
+                              : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
+                          }`}
+                        >
+                          {realtimeStatus === 'connected'
+                            ? 'Live'
+                            : realtimeStatus === 'error'
+                            ? 'Offline'
+                            : realtimeStatus === 'disconnected'
+                            ? 'Reconnecting'
+                            : 'Connecting'}
+                        </span>
+                      )}
                     </>
                   )}
                 </p>
@@ -1944,7 +2014,14 @@ export function ChatWindow({
             </a>
           </div>
         ) : (
-          <form onSubmit={handleSendMessage} className="flex gap-2 sm:gap-3 items-center">
+          <div className="space-y-2">
+            {!isWindowOpen && (
+              <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 text-xs text-amber-700 dark:text-amber-300 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>24h window closed — only approved templates can be sent.</span>
+              </div>
+            )}
+            <form onSubmit={handleSendMessage} className="flex gap-2 sm:gap-3 items-center">
             {/* Hide media button in broadcast mode, show template button */}
             {!broadcastGroupName && (
               <Button
@@ -1952,8 +2029,9 @@ export function ChatWindow({
                 variant="ghost"
                 size="sm"
                 onClick={() => setShowMediaUpload(true)}
-                className="h-10 w-10 p-0 rounded-xl hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100 transition-colors shrink-0"
-                title="Attach media"
+                disabled={!isWindowOpen}
+                className="h-10 w-10 p-0 rounded-xl hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-500 hover:text-stone-900 dark:hover:text-stone-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+                title={isWindowOpen ? "Attach media" : "24h window closed"}
               >
                 <Paperclip className="h-4.5 w-4.5" />
               </Button>
@@ -1973,20 +2051,22 @@ export function ChatWindow({
               value={messageInput}
               onChange={(e) => setMessageInput(e.target.value)}
               placeholder={
-                isLoading || sendingMedia
-                  ? "Sending..."
-                  : broadcastGroupName
-                    ? "Type broadcast message..."
-                    : "Type a message..."
+                !isWindowOpen
+                  ? "24h window closed — send a template"
+                  : isLoading || sendingMedia
+                    ? "Sending..."
+                    : broadcastGroupName
+                      ? "Type broadcast message..."
+                      : "Type a message..."
               }
-              className="flex-1 border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#18201B] focus-visible:ring-[#5F7C65]/30 focus-visible:border-[#5F7C65] rounded-xl px-4 py-2.5 text-xs sm:text-sm text-stone-900 dark:text-stone-100 placeholder:text-stone-400 shadow-2xs h-10"
+              className="flex-1 border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#18201B] focus-visible:ring-[#5F7C65]/30 focus-visible:border-[#5F7C65] rounded-xl px-4 py-2.5 text-xs sm:text-sm text-stone-900 dark:text-stone-100 placeholder:text-stone-400 shadow-2xs h-10 disabled:opacity-50"
               maxLength={1000}
-              disabled={isLoading || sendingMedia}
+              disabled={!isWindowOpen || isLoading || sendingMedia}
               autoFocus
             />
             <Button
               type="submit"
-              disabled={!messageInput.trim() || isLoading || sendingMedia}
+              disabled={!isWindowOpen || !messageInput.trim() || isLoading || sendingMedia}
               className="bg-[#5F7C65] hover:bg-[#526D57] text-white px-4 sm:px-5 h-10 rounded-xl shadow-[inset_0_1px_2px_0_rgba(255,255,255,0.2)] disabled:opacity-40 disabled:cursor-not-allowed transition-all shrink-0 font-medium text-xs sm:text-sm"
             >
               {isLoading || sendingMedia ? (
@@ -1995,7 +2075,8 @@ export function ChatWindow({
                 <Send className="h-4 w-4" />
               )}
             </Button>
-          </form>
+            </form>
+          </div>
         )}
       </div>
 

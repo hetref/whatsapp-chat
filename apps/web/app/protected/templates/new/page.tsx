@@ -39,6 +39,8 @@ interface TemplateComponent {
   type: 'HEADER' | 'BODY' | 'FOOTER' | 'BUTTONS';
   format?: 'TEXT' | 'IMAGE' | 'VIDEO' | 'DOCUMENT' | 'LOCATION';
   text?: string;
+  add_security_recommendation?: boolean;
+  code_expiration_minutes?: number;
   example?: {
     header_text?: string[];
     body_text?: string[][];
@@ -54,6 +56,7 @@ interface ButtonComponent {
   flow_id?: string;
   flow_action?: 'navigate' | 'data_exchange';
   navigate_screen?: string;
+  otp_type?: 'COPY_CODE';
 }
 
 interface CreateTemplateRequest {
@@ -66,6 +69,7 @@ interface CreateTemplateRequest {
 
 // Language options based on WhatsApp supported languages
 const SUPPORTED_LANGUAGES = [
+  { code: 'en', name: 'English' },
   { code: 'en_US', name: 'English (US)' },
   { code: 'en_GB', name: 'English (UK)' },
   { code: 'es_ES', name: 'Spanish (Spain)' },
@@ -94,6 +98,9 @@ export default function NewTemplatePage() {
       }
     ]
   });
+  const [addSecurityRecommendation, setAddSecurityRecommendation] = useState(true);
+  const [addCodeExpiration, setAddCodeExpiration] = useState(true);
+  const [codeExpirationMinutes, setCodeExpirationMinutes] = useState(10);
 
   const [isCreating, setIsCreating] = useState(false);
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -283,6 +290,13 @@ export default function NewTemplatePage() {
       errors.push('Template language is required');
     }
 
+    if (templateData.category === 'AUTHENTICATION') {
+      if (addCodeExpiration && (!Number.isInteger(codeExpirationMinutes) || codeExpirationMinutes < 1 || codeExpirationMinutes > 90)) {
+        errors.push('Code expiration must be between 1 and 90 minutes');
+      }
+      return errors;
+    }
+
     // Validate components
     const hasBody = templateData.components.some(comp => comp.type === 'BODY');
     if (!hasBody) {
@@ -410,7 +424,21 @@ export default function NewTemplatePage() {
     setIsCreating(true);
 
     try {
-      const requestComponents = templateData.components.map(comp => {
+      const requestComponents = templateData.category === 'AUTHENTICATION'
+        ? [
+            {
+              type: 'BODY' as const,
+              ...(addSecurityRecommendation && { add_security_recommendation: true }),
+            },
+            ...(addCodeExpiration
+              ? [{ type: 'FOOTER' as const, code_expiration_minutes: codeExpirationMinutes }]
+              : []),
+            {
+              type: 'BUTTONS' as const,
+              buttons: [{ type: 'OTP' as const, otp_type: 'COPY_CODE' as const, text: 'Copy code' }],
+            },
+          ]
+        : templateData.components.map(comp => {
         if (comp.type === 'HEADER' && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(comp.format || '')) {
           return {
             ...comp,
@@ -446,6 +474,9 @@ export default function NewTemplatePage() {
 
       const payload = {
         ...templateData,
+        message_send_ttl_seconds: templateData.category === 'AUTHENTICATION'
+          ? undefined
+          : templateData.message_send_ttl_seconds,
         components: requestComponents
       };
 
@@ -672,7 +703,7 @@ export default function NewTemplatePage() {
                   </div>
                 </div>
 
-                <div>
+                {templateData.category !== 'AUTHENTICATION' && <div>
                   <Label htmlFor="template_ttl" className="text-xs font-medium text-stone-700 dark:text-stone-300">
                     TTL / Expiry Duration (seconds)
                   </Label>
@@ -690,11 +721,80 @@ export default function NewTemplatePage() {
                     className="mt-1 h-9 text-xs rounded-xl border-stone-300/80 dark:border-stone-700/80 bg-white/90 dark:bg-stone-900/90 shadow-2xs font-mono"
                   />
                   <p className="text-[10px] text-stone-400 mt-1">Leave empty for standard Meta default</p>
-                </div>
+                </div>}
               </div>
             </div>
           </div>
 
+          {templateData.category === 'AUTHENTICATION' ? (
+            <div className="space-y-5">
+              <section className="rounded-2xl border border-stone-200/80 dark:border-stone-800/80 bg-white/80 dark:bg-stone-900/70 p-5 space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">Code delivery setup</h2>
+                  <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
+                    Choose how customers send the code from WhatsApp to your app.
+                  </p>
+                </div>
+                <label className="flex items-start gap-3 rounded-xl border border-[#5F7C65]/40 bg-[#5F7C65]/5 p-3 cursor-default">
+                  <input type="radio" checked readOnly className="mt-0.5 accent-[#2D583F]" />
+                  <span>
+                    <span className="block text-xs font-semibold text-stone-800 dark:text-stone-200">Copy code</span>
+                    <span className="block text-[11px] text-stone-500 dark:text-stone-400 mt-0.5">
+                      Basic authentication with quick setup. Customers copy and paste the code into your app.
+                    </span>
+                  </span>
+                </label>
+              </section>
+
+              <section className="rounded-2xl border border-stone-200/80 dark:border-stone-800/80 bg-white/80 dark:bg-stone-900/70 p-5 space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">Content</h2>
+                  <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
+                    Authentication message text is set by Meta. Add optional details below.
+                  </p>
+                </div>
+                <label className="flex items-center gap-2.5 text-xs text-stone-700 dark:text-stone-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={addSecurityRecommendation}
+                    onChange={(event) => setAddSecurityRecommendation(event.target.checked)}
+                    className="size-4 rounded accent-[#2D583F]"
+                  />
+                  Add security recommendation
+                </label>
+                <label className="flex items-center gap-2.5 text-xs text-stone-700 dark:text-stone-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={addCodeExpiration}
+                    onChange={(event) => setAddCodeExpiration(event.target.checked)}
+                    className="size-4 rounded accent-[#2D583F]"
+                  />
+                  Add expiration time for the code
+                </label>
+                {addCodeExpiration && (
+                  <div className="ml-6 max-w-sm rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900/70 p-3">
+                    <Label htmlFor="code_expiration_minutes" className="text-xs font-medium text-stone-700 dark:text-stone-300">
+                      Expires in
+                    </Label>
+                    <div className="mt-1 flex items-center gap-2">
+                      <Input
+                        id="code_expiration_minutes"
+                        type="number"
+                        min={1}
+                        max={90}
+                        value={codeExpirationMinutes}
+                        onChange={(event) => setCodeExpirationMinutes(Number(event.target.value))}
+                        className="h-9 w-24 text-xs"
+                      />
+                      <span className="text-xs text-stone-600 dark:text-stone-400">minutes</span>
+                    </div>
+                    <p className="text-[10px] text-stone-500 mt-1">Choose a value from 1 to 90 minutes.</p>
+                  </div>
+                )}
+              </section>
+            </div>
+          ) : (
+          <>
           {/* Section 2: Template Components Builder */}
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-3">
@@ -1358,6 +1458,8 @@ export default function NewTemplatePage() {
               ))}
             </div>
           </div>
+          </>
+          )}
         </div>
 
         {/* Live WhatsApp Mockup Preview Column */}
@@ -1366,7 +1468,7 @@ export default function NewTemplatePage() {
             <div className="w-full max-w-sm sticky top-6 space-y-4">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-stone-600 dark:text-stone-400 uppercase tracking-wider font-mono">
-                  Live WhatsApp Preview
+                  {templateData.category === 'AUTHENTICATION' ? 'Template Preview' : 'Live WhatsApp Preview'}
                 </span>
                 <span className="text-[10px] text-stone-400 font-mono">Dynamic Sample Render</span>
               </div>
@@ -1433,7 +1535,17 @@ export default function NewTemplatePage() {
                   })()}
 
                   {/* Body Preview */}
-                  {(() => {
+                  {templateData.category === 'AUTHENTICATION' ? (
+                    <div className="text-xs leading-relaxed space-y-1">
+                      <p>
+                        {'{{1}}'} is your verification code.
+                        {addSecurityRecommendation && ' For your security, do not share this code.'}
+                      </p>
+                      {addCodeExpiration && (
+                        <p className="text-[10px] text-white/70">Expires in {codeExpirationMinutes} minutes.</p>
+                      )}
+                    </div>
+                  ) : (() => {
                     const bodyComp = templateData.components.find((c) => c.type === 'BODY');
                     const text = bodyComp?.text
                       ? replaceVariablesWithExamples(bodyComp.text, bodyComp.example?.body_text?.[0])
@@ -1459,6 +1571,13 @@ export default function NewTemplatePage() {
 
                 {/* Buttons Preview */}
                 {(() => {
+                  if (templateData.category === 'AUTHENTICATION') {
+                    return (
+                      <div className="mt-2 py-2 px-3 rounded-xl bg-stone-800/90 text-center text-xs font-medium text-emerald-300 border border-stone-700/60 shadow-xs">
+                        Copy code
+                      </div>
+                    );
+                  }
                   const buttonsComp = templateData.components.find((c) => c.type === 'BUTTONS');
                   if (buttonsComp?.buttons && buttonsComp.buttons.length > 0) {
                     return (

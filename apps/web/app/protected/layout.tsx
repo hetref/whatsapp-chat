@@ -37,6 +37,7 @@ import {
   useSubscriptionStatus,
 } from "@/components/subscription-guard";
 import { ThemeSwitcher } from "@/components/theme-switcher";
+import { ChatRealtimeProvider } from "@/components/providers/realtime-provider";
 
 const navItems = [
   {
@@ -514,7 +515,9 @@ export default function ProtectedLayout({
           </div>
         )}
         <div className="flex-1 min-w-0 min-h-0 h-full overflow-hidden flex flex-col">
-          <SubscriptionGuard>{children}</SubscriptionGuard>
+          <SubscriptionGuard>
+            <ChatRealtimeProvider>{children}</ChatRealtimeProvider>
+          </SubscriptionGuard>
         </div>
       </main>
     </div>

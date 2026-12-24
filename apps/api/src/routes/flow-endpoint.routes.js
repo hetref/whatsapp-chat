@@ -11,6 +11,7 @@ import {
 } from '../services/flow-s3-key.service.js';
 import { chatEventBus } from '../services/event-bus.service.js';
 import { sendFlowSubmissionEmails } from '../services/email.service.js';
+import { notifyNewIncomingMessage } from '../services/push.service.js';
 
 const router = Router();
 
@@ -387,6 +388,17 @@ async function handleFlowPost(req, res) {
                                         media_data: JSON.stringify(mediaData),
                                         status: 'delivered',
                                     },
+                                });
+
+                                void notifyNewIncomingMessage({
+                                    recipientUserId: flow.userId,
+                                    senderId: contact.id,
+                                    senderName: contact.customName || contact.whatsappName || contact.phoneNumber,
+                                    messagePreview: savedMsg.content,
+                                    conversationId: contact.id,
+                                    messageId: savedMsg.id,
+                                }).catch((pushErr) => {
+                                    console.warn('[Flow Endpoint] Message push delivery warning:', pushErr?.message || pushErr);
                                 });
                                 console.log('[Flow Endpoint] Real-time message created & published for contact:', contact.id);
                             } catch (msgErr) {

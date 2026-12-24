@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@repo/db';
 import { chatEventBus } from '../services/event-bus.service.js';
 import { sendFlowSubmissionEmail } from '../services/email.service.js';
+import { notifyNewIncomingMessage, notifyNewIncomingReaction } from '../services/push.service.js';
 
 const router = Router();
 
@@ -541,6 +542,20 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 reactions: filtered,
                                 timestamp: messageTimestamp.toISOString(),
                             });
+
+                            if (emoji) {
+                                void notifyNewIncomingReaction({
+                                    recipientUserId: targetMessage.userId || businessOwnerId,
+                                    senderId: existingContact.id,
+                                    senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+                                    conversationId: targetMessage.contactId || existingContact.id,
+                                    messageId: targetMessage.id,
+                                    emoji,
+                                    reactionTimestamp: messageTimestamp.toISOString(),
+                                }).catch((pushErr) => {
+                                    console.warn('[API Webhook POST] Reaction push delivery warning:', pushErr?.message || pushErr);
+                                });
+                            }
                         } catch (reactionErr) {
                             console.error('[API Webhook POST] Error updating message reaction:', reactionErr);
                         }
@@ -682,6 +697,17 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 reactions: savedMessage.reactions,
                                 status: 'delivered',
                             },
+                        });
+
+                        void notifyNewIncomingMessage({
+                            recipientUserId: businessOwnerId,
+                            senderId: existingContact.id,
+                            senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+                            messagePreview: savedMessage.content,
+                            conversationId: existingContact.id,
+                            messageId: savedMessage.id,
+                        }).catch((pushErr) => {
+                            console.warn('[API Webhook POST] Message push delivery warning:', pushErr?.message || pushErr);
                         });
                     } catch (err) {
                         console.error('[API Webhook POST] Error upserting message:', err);

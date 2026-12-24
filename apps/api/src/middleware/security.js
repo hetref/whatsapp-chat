@@ -1,14 +1,25 @@
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
-import { getAllowedOrigins } from '../config/env.js';
+import { env, getAllowedOrigins } from '../config/env.js';
+
+function isDevLanOrExpoOrigin(origin) {
+    if (!origin || env.nodeEnv === 'production') return false;
+    return (
+        origin.startsWith('http://localhost:') ||
+        origin.startsWith('http://127.0.0.1:') ||
+        /^http:\/\/(192\.168\.|10\.|172\.)[\d.]+(?::\d+)?$/.test(origin) ||
+        origin.startsWith('exp://') ||
+        origin.startsWith('wachat://')
+    );
+}
 
 export function createSecurityMiddleware() {
     const allowedOrigins = getAllowedOrigins();
 
     const corsMiddleware = cors({
         origin(origin, callback) {
-            if (!origin || allowedOrigins.includes(origin)) {
+            if (!origin || allowedOrigins.includes(origin) || isDevLanOrExpoOrigin(origin)) {
                 callback(null, true);
                 return;
             }

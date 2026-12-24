@@ -6,12 +6,18 @@
     "scripts": {
         "build": "node --check src/index.js",
         "dev": "nodemon src/index.js",
-        "start": "node src/index.js"
+        "start": "node src/index.js",
+        "push:receipts": "node src/scripts/process-push-receipts.js",
+        "test": "node --test tests/*.test.js"
     },
     "dependencies": {
         "@aws-sdk/client-s3": "^3.916.0",
         "@aws-sdk/s3-request-presigner": "^3.916.0",
+        "@better-auth/expo": "^1.7.6",
         "@repo/db": "*",
+        "@upstash/realtime": "^1.2.2",
+        "@upstash/redis": "^1.41.1",
+        "better-auth": "^1.7.6",
         "cors": "^2.8.5",
         "dotenv": "^16.6.1",
         "express": "^4.21.2",
@@ -20,7 +26,8 @@
         "morgan": "^1.10.0",
         "multer": "^2.0.2",
         "nodemailer": "^10.0.12",
-        "razorpay": "^2.9.6"
+        "razorpay": "^2.9.6",
+        "zod": "^4.6.7"
     },
     "devDependencies": {
         "nodemon": "^3.1.10"

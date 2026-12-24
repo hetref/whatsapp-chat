@@ -7,6 +7,16 @@ import {
   formatFlowReplyForChat,
   recordFlowSubmissionAndNotify,
 } from '@/lib/flows/flow-submission-webhook';
+import {
+  publishChatMessageEvent,
+  publishChatReactionEvent,
+  publishChatStatusEvent,
+} from '@/lib/realtime';
+import {
+  notifyNewIncomingMessage,
+  notifyNewIncomingReaction,
+} from '@/lib/push-notifications';
+import { serializeMediaData } from '@/lib/realtime-shared';
 
 export const runtime = 'nodejs';
 
@@ -100,18 +110,18 @@ async function upsertMessageReaction(params: {
 }) {
   let message = await prisma.message.findUnique({
     where: { id: params.messageId },
-    select: { id: true, userId: true, reactions: true },
+    select: { id: true, userId: true, contactId: true, reactions: true },
   });
 
   if (!message) {
     message = await prisma.message.findFirst({
       where: { id: params.messageId, userId: params.userId },
-      select: { id: true, userId: true, reactions: true },
+      select: { id: true, userId: true, contactId: true, reactions: true },
     });
   }
 
   if (!message) {
-    return { updated: false, reason: 'not_found' as const };
+    return { updated: false as const, reason: 'not_found' as const };
   }
 
   const current = normalizeReactions(message.reactions);
@@ -132,7 +142,12 @@ async function upsertMessageReaction(params: {
     data: { reactions: filtered },
   });
 
-  return { updated: true };
+  return {
+    updated: true as const,
+    messageId: message.id,
+    contactId: message.contactId,
+    reactions: filtered,
+  };
 }
 
 const STATUS_RANK: Record<string, number> = {
@@ -156,7 +171,7 @@ async function processStatusUpdate(statusItem: any) {
 
   const existing = await prisma.message.findUnique({
     where: { id: messageId },
-    select: { id: true, status: true, deliveredAt: true },
+    select: { id: true, status: true, deliveredAt: true, contactId: true },
   });
 
   if (!existing) {
@@ -194,10 +209,22 @@ async function processStatusUpdate(statusItem: any) {
   }
 
   try {
-    await prisma.message.update({
+    const updated = await prisma.message.update({
       where: { id: messageId },
       data: updateData,
     });
+
+    if (existing.contactId) {
+      await publishChatStatusEvent({
+        messageId: updated.id,
+        conversationId: existing.contactId,
+        status: updated.status,
+        deliveredAt: updated.deliveredAt ? updated.deliveredAt.toISOString() : null,
+        readAt: updated.readAt ? updated.readAt.toISOString() : null,
+        errorMessage: updated.errorMessage ?? null,
+        timestamp: statusDate.toISOString(),
+      });
+    }
   } catch (e) {
     console.error(`[Webhook Status /:token] Error updating ${messageId}:`, e);
   }
@@ -616,6 +643,25 @@ export async function POST(
 
             if (!result.updated) {
               console.warn(`[Webhook POST /:token] Reaction target not found: ${reactionTargetId}`);
+            } else if (result.contactId) {
+              await publishChatReactionEvent({
+                messageId: result.messageId,
+                conversationId: result.contactId,
+                reactions: result.reactions,
+                timestamp: messageTimestamp,
+              });
+
+              await notifyNewIncomingReaction({
+                recipientUserId: businessOwnerId,
+                senderId: existingContact.id,
+                senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+                conversationId: result.contactId,
+                messageId: result.messageId,
+                emoji,
+                reactionTimestamp: messageTimestamp,
+              }).catch((pushErr) => {
+                console.warn('[Webhook POST /:token] Reaction push delivery warning:', pushErr);
+              });
             }
 
             continue;
@@ -669,7 +715,7 @@ export async function POST(
 
           // Store incoming message with upsert to prevent unique key constraint errors on retries
           try {
-            await prisma.message.upsert({
+            const savedMessage = await prisma.message.upsert({
               where: { id: messageObject.id },
               update: {
                 content: messageObject.content,
@@ -687,6 +733,30 @@ export async function POST(
                 messageType: messageObject.message_type,
                 mediaData: messageObject.media_data || undefined,
               },
+            });
+
+            await publishChatMessageEvent({
+              id: savedMessage.id,
+              conversationId: savedMessage.contactId || existingContact.id,
+              senderId: savedMessage.contactId || existingContact.id,
+              receiverId: savedMessage.userId,
+              content: savedMessage.content,
+              createdAt: savedMessage.timestamp.toISOString(),
+              isSentByMe: savedMessage.isSentByMe,
+              messageType: savedMessage.messageType,
+              mediaData: serializeMediaData(savedMessage.mediaData),
+              status: savedMessage.status ?? null,
+            });
+
+            await notifyNewIncomingMessage({
+              recipientUserId: businessOwnerId,
+              senderId: existingContact.id,
+              senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+              messagePreview: savedMessage.content,
+              conversationId: savedMessage.contactId || existingContact.id,
+              messageId: savedMessage.id,
+            }).catch((pushErr) => {
+              console.warn('[Webhook POST /:token] Message push delivery warning:', pushErr);
             });
           } catch (messageError: unknown) {
             console.error('[Webhook POST /:token] Error storing message:', messageError);
