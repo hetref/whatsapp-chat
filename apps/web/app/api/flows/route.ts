@@ -15,6 +15,11 @@ import {
   type FlowCategory,
   type FlowStatus,
 } from "@/lib/flows/flow-types";
+import {
+  generateFlowKeyPair,
+  uploadEncryptedFlowKeysToS3,
+  registerMetaPublicKey,
+} from "@/lib/flows/flow-s3-key";
 
 export const runtime = "nodejs";
 
@@ -43,14 +48,57 @@ export async function GET() {
           const metaFlowList: Array<{ id: string; name: string; status?: string; categories?: string[] }> =
             Array.isArray(metaData.data) ? metaData.data : [];
           const existingMetaIds = new Set(flows.map((f) => f.metaFlowId).filter(Boolean));
+          const toStoredFlow = (record: {
+            id: string;
+            name: string;
+            description: string | null;
+            category: string;
+            status: string;
+            metaFlowId: string | null;
+            flowJson: unknown;
+            screenConfig: unknown;
+            createdAt: Date;
+            updatedAt: Date;
+          }) => ({
+            id: record.id,
+            name: record.name,
+            description: record.description,
+            category: record.category as FlowCategory,
+            status: record.status as FlowStatus,
+            metaFlowId: record.metaFlowId,
+            flowJson: isRecord(record.flowJson) ? record.flowJson : {},
+            screenConfig: isFlowBuilderConfig(record.screenConfig)
+              ? record.screenConfig
+              : { screens: [] },
+            createdAt: record.createdAt.toISOString(),
+            updatedAt: record.updatedAt.toISOString(),
+          });
+
           for (const mf of metaFlowList) {
+            const normalizedStatus: FlowStatus =
+              mf.status?.toUpperCase() === "DRAFT"
+                ? "DRAFT"
+                : mf.status?.toUpperCase() === "DEPRECATED"
+                  ? "DEPRECATED"
+                  : "PUBLISHED";
+            const existingFlow = flows.find((f) => f.metaFlowId === mf.id);
+
+            if (existingFlow) {
+              if (existingFlow.status !== normalizedStatus) {
+                existingFlow.status = normalizedStatus;
+                try {
+                  await prisma.whatsAppFlow.updateMany({
+                    where: { metaFlowId: mf.id, userId },
+                    data: { status: normalizedStatus },
+                  });
+                } catch (updateErr) {
+                  console.warn("[Flows GET] Failed to sync status for flow:", mf.id, updateErr);
+                }
+              }
+              continue;
+            }
+
             if (!existingMetaIds.has(mf.id)) {
-              const normalizedStatus: FlowStatus =
-                mf.status === "DRAFT"
-                  ? "DRAFT"
-                  : mf.status === "DEPRECATED"
-                    ? "DEPRECATED"
-                    : "PUBLISHED";
               const safeName = String(mf.name || "Meta Flow").slice(0, 60);
               const safeCategory = String(mf.categories?.[0] || "OTHER").slice(0, 32) as FlowCategory;
               const fallbackFlow = {
@@ -65,31 +113,6 @@ export async function GET() {
                 createdAt: new Date().toISOString(),
                 updatedAt: new Date().toISOString(),
               };
-              const toStoredFlow = (record: {
-                id: string;
-                name: string;
-                description: string | null;
-                category: string;
-                status: string;
-                metaFlowId: string | null;
-                flowJson: unknown;
-                screenConfig: unknown;
-                createdAt: Date;
-                updatedAt: Date;
-              }) => ({
-                id: record.id,
-                name: record.name,
-                description: record.description,
-                category: record.category as FlowCategory,
-                status: record.status as FlowStatus,
-                metaFlowId: record.metaFlowId,
-                flowJson: isRecord(record.flowJson) ? record.flowJson : {},
-                screenConfig: isFlowBuilderConfig(record.screenConfig)
-                  ? record.screenConfig
-                  : { screens: [] },
-                createdAt: record.createdAt.toISOString(),
-                updatedAt: record.updatedAt.toISOString(),
-              });
 
               try {
                 // meta_flow_id has a global unique constraint; avoid triggering P2002 if already synced
@@ -182,7 +205,12 @@ export async function POST(request: NextRequest) {
 
     const settings = await prisma.userSettings.findUnique({
       where: { id: userId },
-      select: { businessAccountId: true },
+      select: {
+        businessAccountId: true,
+        accessToken: true,
+        phoneNumberId: true,
+        apiVersion: true,
+      },
     });
     const flow = await createFlow({
       userId,
@@ -194,6 +222,34 @@ export async function POST(request: NextRequest) {
       flowJson: generateFlowJson(screenConfig),
       screenConfig,
     });
+
+    // Generate RSA-2048 key pair, register original public key on Meta, and store encrypted keys on S3
+    try {
+      const { privateKeyPem, publicKeyPem } = generateFlowKeyPair();
+
+      if (settings?.accessToken && settings?.phoneNumberId) {
+        try {
+          await registerMetaPublicKey({
+            accessToken: settings.accessToken,
+            phoneNumberId: settings.phoneNumberId,
+            apiVersion: settings.apiVersion || "v23.0",
+            publicKeyPem,
+          });
+        } catch (metaErr) {
+          console.warn("[Flows POST] Meta public key registration warning:", metaErr);
+        }
+      }
+
+      await uploadEncryptedFlowKeysToS3({
+        userId,
+        flowId: flow.id,
+        privateKeyPem,
+        publicKeyPem,
+      });
+    } catch (keyErr) {
+      console.error("[Flows POST] Failed to upload encrypted keys to S3:", keyErr);
+    }
+
     return NextResponse.json({ success: true, data: flow }, { status: 201 });
   } catch (error) {
     console.error("[Flows POST] Failed to create flow:", error);

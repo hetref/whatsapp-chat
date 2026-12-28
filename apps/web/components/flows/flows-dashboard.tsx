@@ -11,8 +11,8 @@ import { Toaster, toast } from "@/components/ui/toast";
 import type { StoredFlow } from "@/lib/flows/flow-types";
 
 const statusNames: Record<StoredFlow["status"], string> = {
-  DRAFT: "Draft",
-  PUBLISHED: "Published",
+  DRAFT: "Not Verified (Draft)",
+  PUBLISHED: "Verified (Published)",
   DEPRECATED: "Deprecated",
 };
 
@@ -112,6 +112,56 @@ export default function FlowsDashboard() {
         <Button asChild><Link href="/protected/flows/new"><FilePlus2 className="mr-2 size-4" />Create New Flow</Link></Button>
       </div>
 
+      {/* Quick Status Filter Tabs */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
+        <button
+          type="button"
+          onClick={() => setStatusFilter("ALL")}
+          className={`px-3 py-1.5 rounded-lg font-medium transition-all ${
+            statusFilter === "ALL"
+              ? "bg-[#5F7C65] text-white shadow-xs"
+              : "bg-muted hover:bg-muted/80 text-muted-foreground"
+          }`}
+        >
+          All Flows ({flows.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter("PUBLISHED")}
+          className={`px-3 py-1.5 rounded-lg font-medium transition-all ${
+            statusFilter === "PUBLISHED"
+              ? "bg-emerald-600 text-white shadow-xs"
+              : "bg-muted hover:bg-muted/80 text-muted-foreground"
+          }`}
+        >
+          ✓ Verified Flows ({flows.filter((f) => f.status === "PUBLISHED").length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter("DRAFT")}
+          className={`px-3 py-1.5 rounded-lg font-medium transition-all ${
+            statusFilter === "DRAFT"
+              ? "bg-amber-600 text-white shadow-xs"
+              : "bg-muted hover:bg-muted/80 text-muted-foreground"
+          }`}
+        >
+          ⚠️ Not Verified ({flows.filter((f) => f.status === "DRAFT").length})
+        </button>
+        {flows.some((f) => f.status === "DEPRECATED") && (
+          <button
+            type="button"
+            onClick={() => setStatusFilter("DEPRECATED")}
+            className={`px-3 py-1.5 rounded-lg font-medium transition-all ${
+              statusFilter === "DEPRECATED"
+                ? "bg-stone-600 text-white shadow-xs"
+                : "bg-muted hover:bg-muted/80 text-muted-foreground"
+            }`}
+          >
+            Deprecated ({flows.filter((f) => f.status === "DEPRECATED").length})
+          </button>
+        )}
+      </div>
+
       <div className="flex flex-col gap-3 rounded-xl border bg-card p-3 sm:flex-row">
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -119,8 +169,8 @@ export default function FlowsDashboard() {
         </div>
         <select className="h-9 rounded-md border border-input bg-background px-3 text-sm" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} aria-label="Filter by status">
           <option value="ALL">All statuses</option>
-          <option value="DRAFT">Draft</option>
-          <option value="PUBLISHED">Published</option>
+          <option value="PUBLISHED">Verified (Published)</option>
+          <option value="DRAFT">Not Verified (Draft / Remaining)</option>
           <option value="DEPRECATED">Deprecated</option>
         </select>
       </div>

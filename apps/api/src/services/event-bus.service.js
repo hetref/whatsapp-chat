@@ -1,4 +1,9 @@
 import { EventEmitter } from 'node:events';
+import {
+    publishRealtimeMessage,
+    publishRealtimeReaction,
+    publishRealtimeStatus,
+} from './realtime.service.js';
 
 class ChatEventBus extends EventEmitter {
     constructor() {
@@ -7,10 +12,11 @@ class ChatEventBus extends EventEmitter {
     }
 
     /**
-     * Broadcast a message status update to subscribers
+     * Broadcast a message status update to subscribers and Upstash Realtime.
      * @param {Object} event
      * @param {string} event.userId
      * @param {string} [event.contactId]
+     * @param {string} [event.groupId]
      * @param {string} event.messageId
      * @param {'PENDING'|'SENT'|'DELIVERED'|'READ'|'FAILED'} event.status
      * @param {string} [event.timestamp]
@@ -33,27 +39,41 @@ class ChatEventBus extends EventEmitter {
             recipientId: event.recipientId || null,
         };
 
-        // Emit for specific user
         if (event.userId) {
             this.emit(`user:${event.userId}`, payload);
         }
 
-        // Emit for specific contact/conversation if known
         if (event.contactId) {
             this.emit(`conversation:${event.contactId}`, payload);
+            void publishRealtimeStatus({
+                messageId: event.messageId,
+                conversationId: event.contactId,
+                status: payload.status,
+                deliveredAt: payload.deliveredAt,
+                readAt: payload.readAt,
+                errorMessage: payload.errorMessage,
+                timestamp: payload.timestamp,
+            });
         }
 
-        // Emit for specific broadcast group if known
         if (event.groupId) {
             this.emit(`conversation:${event.groupId}`, payload);
+            void publishRealtimeStatus({
+                messageId: event.messageId,
+                conversationId: event.groupId,
+                status: payload.status,
+                deliveredAt: payload.deliveredAt,
+                readAt: payload.readAt,
+                errorMessage: payload.errorMessage,
+                timestamp: payload.timestamp,
+            });
         }
 
-        // Global emit for listeners
         this.emit('status_update', { ...payload, userId: event.userId });
     }
 
     /**
-     * Broadcast a newly received or created message
+     * Broadcast a newly persisted message to subscribers and Upstash Realtime.
      * @param {Object} event
      * @param {string} event.userId
      * @param {string} [event.contactId]
@@ -72,19 +92,44 @@ class ChatEventBus extends EventEmitter {
             this.emit(`user:${event.userId}`, payload);
         }
 
+        const msg = event.message || {};
         if (event.contactId) {
             this.emit(`conversation:${event.contactId}`, payload);
+            void publishRealtimeMessage({
+                id: msg.id,
+                conversationId: event.contactId,
+                senderId: msg.sender_id || event.userId,
+                receiverId: msg.receiver_id || event.contactId,
+                content: msg.content || '',
+                createdAt: msg.timestamp || new Date().toISOString(),
+                isSentByMe: msg.is_sent_by_me,
+                messageType: msg.message_type || 'text',
+                mediaData: msg.media_data ?? null,
+                status: msg.status || 'sent',
+            });
         }
 
         if (event.groupId) {
             this.emit(`conversation:${event.groupId}`, payload);
+            void publishRealtimeMessage({
+                id: msg.id,
+                conversationId: event.groupId,
+                senderId: msg.sender_id || event.userId,
+                receiverId: msg.receiver_id || event.groupId,
+                content: msg.content || '',
+                createdAt: msg.timestamp || new Date().toISOString(),
+                isSentByMe: msg.is_sent_by_me,
+                messageType: msg.message_type || 'text',
+                mediaData: msg.media_data ?? null,
+                status: msg.status || 'sent',
+            });
         }
 
         this.emit('new_message', { ...payload, userId: event.userId });
     }
 
     /**
-     * Broadcast a reaction update on a message
+     * Broadcast a reaction update to subscribers and Upstash Realtime.
      * @param {Object} event
      * @param {string} event.userId
      * @param {string} [event.contactId]
@@ -107,6 +152,12 @@ class ChatEventBus extends EventEmitter {
 
         if (event.contactId) {
             this.emit(`conversation:${event.contactId}`, payload);
+            void publishRealtimeReaction({
+                messageId: event.messageId,
+                conversationId: event.contactId,
+                reactions: payload.reactions,
+                timestamp: payload.timestamp,
+            });
         }
 
         this.emit('reaction_update', { ...payload, userId: event.userId });

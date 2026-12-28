@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "extra": {
+      "eas": {
+        "projectId": "33c4a433-4b8c-42b1-a022-e98a230495c6"
+      }
+    },
+    "android": {
+      "package": "com.mayurdevallysteam.whatsappmonorepo"
+    }
+  }
+}

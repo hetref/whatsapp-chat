@@ -1,9 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { randomUUID } from 'node:crypto';
 import { Prisma, prisma } from '@/lib/prisma';
 import { downloadAndUploadToS3 } from '@/lib/aws-s3';
 import { incrementStorageUsed, checkSubscriptionActive } from '@/lib/plan-limits';
 import { getOrCreateUser } from '@/lib/user-sync';
+import {
+  formatFlowReplyForChat,
+  recordFlowSubmissionAndNotify,
+} from '@/lib/flows/flow-submission-webhook';
+import {
+  publishChatMessageEvent,
+  publishChatReactionEvent,
+  publishChatStatusEvent,
+} from '@/lib/realtime';
+import {
+  notifyNewIncomingMessage,
+  notifyNewIncomingReaction,
+} from '@/lib/push-notifications';
+import { serializeMediaData } from '@/lib/realtime-shared';
 
 export const runtime = 'nodejs';
 
@@ -100,18 +113,18 @@ async function upsertMessageReaction(params: {
 }) {
   let message = await prisma.message.findUnique({
     where: { id: params.messageId },
-    select: { id: true, userId: true, reactions: true },
+    select: { id: true, userId: true, contactId: true, reactions: true },
   });
 
   if (!message) {
     message = await prisma.message.findFirst({
       where: { id: params.messageId, userId: params.userId },
-      select: { id: true, userId: true, reactions: true },
+      select: { id: true, userId: true, contactId: true, reactions: true },
     });
   }
 
   if (!message) {
-    return { updated: false, reason: 'not_found' as const };
+    return { updated: false as const, reason: 'not_found' as const };
   }
 
   const current = normalizeReactions(message.reactions);
@@ -132,7 +145,12 @@ async function upsertMessageReaction(params: {
     data: { reactions: filtered },
   });
 
-  return { updated: true };
+  return {
+    updated: true as const,
+    messageId: message.id,
+    contactId: message.contactId,
+    reactions: filtered,
+  };
 }
 
 const STATUS_RANK: Record<string, number> = {
@@ -168,7 +186,7 @@ async function processStatusUpdate(statusItem: WebhookStatusItem) {
 
   const existing = await prisma.message.findUnique({
     where: { id: messageId },
-    select: { id: true, status: true, deliveredAt: true },
+    select: { id: true, status: true, deliveredAt: true, contactId: true },
   });
 
   if (!existing) {
@@ -206,10 +224,22 @@ async function processStatusUpdate(statusItem: WebhookStatusItem) {
   }
 
   try {
-    await prisma.message.update({
+    const updated = await prisma.message.update({
       where: { id: messageId },
       data: updateData,
     });
+
+    if (existing.contactId) {
+      await publishChatStatusEvent({
+        messageId: updated.id,
+        conversationId: existing.contactId,
+        status: updated.status,
+        deliveredAt: updated.deliveredAt ? updated.deliveredAt.toISOString() : null,
+        readAt: updated.readAt ? updated.readAt.toISOString() : null,
+        errorMessage: updated.errorMessage ?? null,
+        timestamp: statusDate.toISOString(),
+      });
+    }
   } catch (e) {
     console.error(`[Webhook Status /:token] Error updating ${messageId}:`, e);
   }
@@ -338,8 +368,8 @@ async function getWhatsAppMediaUrl(
  */
 function processMessageContent(message: WhatsAppMessage) {
   let content = '';
-  const messageType = message.type;
-  let mediaData = null;
+  let messageType: string = message.type;
+  let mediaData: Record<string, any> | null = null;
 
   switch (message.type) {
     case 'text':
@@ -356,34 +386,10 @@ function processMessageContent(message: WhatsAppMessage) {
       } else if (message.interactive?.list_reply?.title) {
         content = message.interactive.list_reply.title;
       } else if (message.interactive?.nfm_reply) {
-        const nfm = message.interactive.nfm_reply;
-        let parsedData: Record<string, unknown> | null = null;
-        try {
-          parsedData = JSON.parse(nfm.response_json);
-        } catch {
-          parsedData = null;
-        }
-
-        if (parsedData && typeof parsedData === 'object') {
-          const entries = Object.entries(parsedData).filter(([k]) => k !== 'flow_token');
-          if (entries.length > 0) {
-            const formattedFields = entries
-              .map(([k, v]) => `• ${k.replace(/_/g, ' ')}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
-              .join('\n');
-            content = `📋 Flow Submission:\n${formattedFields}`;
-          } else {
-            content = nfm.body || 'Flow Completed';
-          }
-        } else {
-          content = nfm.body || 'Flow Completed';
-        }
-
-        mediaData = {
-          type: 'flow_response',
-          flow_token: typeof parsedData?.flow_token === 'string' ? parsedData.flow_token : undefined,
-          response_data: parsedData,
-          raw_response: nfm.response_json,
-        };
+        const flowReply = formatFlowReplyForChat(message.interactive.nfm_reply);
+        content = flowReply.content;
+        messageType = flowReply.messageType;
+        mediaData = flowReply.mediaData;
       } else {
         content = '[Interactive Response]';
       }
@@ -652,6 +658,25 @@ export async function POST(
 
             if (!result.updated) {
               console.warn(`[Webhook POST /:token] Reaction target not found: ${reactionTargetId}`);
+            } else if (result.contactId) {
+              await publishChatReactionEvent({
+                messageId: result.messageId,
+                conversationId: result.contactId,
+                reactions: result.reactions,
+                timestamp: messageTimestamp,
+              });
+
+              await notifyNewIncomingReaction({
+                recipientUserId: businessOwnerId,
+                senderId: existingContact.id,
+                senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+                conversationId: result.contactId,
+                messageId: result.messageId,
+                emoji,
+                reactionTimestamp: messageTimestamp,
+              }).catch((pushErr) => {
+                console.warn('[Webhook POST /:token] Reaction push delivery warning:', pushErr);
+              });
             }
 
             continue;
@@ -705,7 +730,7 @@ export async function POST(
 
           // Store incoming message with upsert to prevent unique key constraint errors on retries
           try {
-            await prisma.message.upsert({
+            const savedMessage = await prisma.message.upsert({
               where: { id: messageObject.id },
               update: {
                 content: messageObject.content,
@@ -724,91 +749,48 @@ export async function POST(
                 mediaData: messageObject.media_data || undefined,
               },
             });
+
+            await publishChatMessageEvent({
+              id: savedMessage.id,
+              conversationId: savedMessage.contactId || existingContact.id,
+              senderId: savedMessage.contactId || existingContact.id,
+              receiverId: savedMessage.userId,
+              content: savedMessage.content,
+              createdAt: savedMessage.timestamp.toISOString(),
+              isSentByMe: savedMessage.isSentByMe,
+              messageType: savedMessage.messageType,
+              mediaData: serializeMediaData(savedMessage.mediaData),
+              status: savedMessage.status ?? null,
+            });
+
+            await notifyNewIncomingMessage({
+              recipientUserId: businessOwnerId,
+              senderId: existingContact.id,
+              senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+              messagePreview: savedMessage.content,
+              conversationId: savedMessage.contactId || existingContact.id,
+              messageId: savedMessage.id,
+            }).catch((pushErr) => {
+              console.warn('[Webhook POST /:token] Message push delivery warning:', pushErr);
+            });
           } catch (messageError: unknown) {
             console.error('[Webhook POST /:token] Error storing message:', messageError);
           }
 
-          // Store flow submission record if message contains flow response
+          // Store flow submission record and trigger email notifications if message contains flow response
           if (message.interactive?.nfm_reply?.response_json) {
-            try {
-              let parsedData: Record<string, unknown> | null = null;
-              try {
-                const parsed: unknown = JSON.parse(message.interactive.nfm_reply.response_json);
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                  parsedData = parsed as Record<string, unknown>;
-                }
-              } catch {}
-
-              if (parsedData) {
-                const flowToken = typeof parsedData.flow_token === 'string' ? parsedData.flow_token : null;
-
-                // Find matching flow in whatsapp_flows
-                let matchedFlow = null;
-                if (flowToken && flowToken !== 'unused') {
-                  const tokenMatch = flowToken.match(/flow_(\d+)_/);
-                  const metaFlowId = tokenMatch ? tokenMatch[1] : flowToken;
-                  matchedFlow = await prisma.whatsAppFlow.findFirst({
-                    where: { userId: businessOwnerId, metaFlowId },
-                    select: { id: true, name: true },
-                  });
-                }
-
-                // If context message ID exists, try finding flow from that message
-                if (!matchedFlow && message.context?.id) {
-                  const originatingMsg = await prisma.message.findFirst({
-                    where: { id: String(message.context.id), userId: businessOwnerId },
-                    select: { mediaData: true },
-                  });
-                  if (originatingMsg?.mediaData) {
-                    try {
-                      const parsedMedia = typeof originatingMsg.mediaData === 'string'
-                        ? (JSON.parse(originatingMsg.mediaData) as Record<string, unknown>)
-                        : (originatingMsg.mediaData as Record<string, unknown>);
-                      const rawButtons = Array.isArray(parsedMedia?.buttons) ? parsedMedia.buttons : [];
-                      const flowButtons = rawButtons.filter(
-                        (b): b is { type?: string; flow_id?: string | number } =>
-                          typeof b === 'object' &&
-                          b !== null &&
-                          String((b as { type?: unknown }).type || '').toUpperCase() === 'FLOW' &&
-                          Boolean((b as { flow_id?: unknown }).flow_id)
-                      );
-                      if (flowButtons.length > 0) {
-                        matchedFlow = await prisma.whatsAppFlow.findFirst({
-                          where: { userId: businessOwnerId, metaFlowId: String(flowButtons[0].flow_id) },
-                          select: { id: true, name: true },
-                        });
-                      }
-                    } catch {}
-                  }
-                }
-
-                // Fallback: match any flow for this user
-                if (!matchedFlow) {
-                  matchedFlow = await prisma.whatsAppFlow.findFirst({
-                    where: { userId: businessOwnerId },
-                    orderBy: { updatedAt: 'desc' },
-                    select: { id: true, name: true },
-                  });
-                }
-
-                if (matchedFlow) {
-                  await prisma.$executeRaw`
-                    INSERT INTO "whatsapp_flow_submissions" (
-                      "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",
-                      "context_message_id", "contact_phone", "contact_name", "response_data", "submitted_at"
-                    ) VALUES (
-                      ${randomUUID()}::uuid, ${matchedFlow.id}::uuid, ${businessOwnerId}, ${existingContact.id}::uuid,
-                      ${String(message.id)}, ${message.context?.id ? String(message.context.id) : null},
-                      ${cleanPhone}, ${existingContact.whatsappName || existingContact.customName || null},
-                      ${JSON.stringify(parsedData)}::jsonb, ${new Date(messageTimestamp)}
-                    )
-                    ON CONFLICT ("whatsapp_message_id") DO NOTHING
-                  `;
-                }
-              }
-            } catch (flowErr) {
-              console.error('[Webhook POST /:token] Error storing flow submission:', flowErr);
-            }
+            await recordFlowSubmissionAndNotify({
+              messageId: message.id,
+              contextId: message.context?.id ? String(message.context.id) : null,
+              responseJson: message.interactive.nfm_reply.response_json,
+              businessOwnerId,
+              contactId: existingContact.id,
+              cleanPhone,
+              contactName: existingContact.whatsappName || existingContact.customName || null,
+              messageTimestamp,
+            }).catch((flowErr) => {
+              console.error('[Webhook POST /:token] Error storing/notifying flow submission:', flowErr);
+            });
           }
         }
       }

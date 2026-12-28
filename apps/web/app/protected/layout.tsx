@@ -25,6 +25,7 @@ import {
   User as UserIcon,
   BadgeCheck,
   GitBranch,
+  ClipboardList,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -35,6 +36,7 @@ import {
   useSubscriptionStatus,
 } from "@/components/subscription-guard";
 import { ThemeSwitcher } from "@/components/theme-switcher";
+import { ChatRealtimeProvider } from "@/components/providers/realtime-provider";
 
 const navItems = [
   {
@@ -63,6 +65,13 @@ const navItems = [
     path: "/protected/flows",
     icon: GitBranch,
     description: "Build WhatsApp Flows",
+    requiresFeature: null as string | null,
+  },
+  {
+    name: "Submissions",
+    path: "/protected/submissions",
+    icon: ClipboardList,
+    description: "Flow & template responses",
     requiresFeature: null as string | null,
   },
   {
@@ -504,7 +513,9 @@ export default function ProtectedLayout({
           </div>
         )}
         <div className="flex-1 min-w-0 min-h-0 h-full overflow-hidden flex flex-col">
-          <SubscriptionGuard>{children}</SubscriptionGuard>
+          <SubscriptionGuard>
+            <ChatRealtimeProvider>{children}</ChatRealtimeProvider>
+          </SubscriptionGuard>
         </div>
       </main>
     </div>

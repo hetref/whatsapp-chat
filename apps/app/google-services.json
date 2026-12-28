@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "938905816497",
+    "project_id": "wachat-eaf73",
+    "storage_bucket": "wachat-eaf73.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:938905816497:android:4bd47e3017b1ad076a8190",
+        "android_client_info": {
+          "package_name": "com.devally.wachat"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCWRZWzHu_je4AILe14twui7Halx5lyiQg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

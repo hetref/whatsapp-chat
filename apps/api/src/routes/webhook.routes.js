@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@repo/db';
 import { chatEventBus } from '../services/event-bus.service.js';
 import { sendFlowSubmissionEmail } from '../services/email.service.js';
+import { notifyNewIncomingMessage, notifyNewIncomingReaction } from '../services/push.service.js';
 
 const router = Router();
 
@@ -114,6 +115,38 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
     }
     if (!flow) return null;
 
+    // If an Endpoint Flow already stored the rich data_exchange submission moments ago
+    // and Meta's terminal nfm_reply only carries flow_token, link contact details without duplicate email.
+    const hasFormFields = Object.keys(responseData).some(
+        (key) => key !== 'flow_token' && key !== 'flowToken'
+    );
+    if (!hasFormFields) {
+        const recentEndpointSubmission = await prisma.whatsAppFlowSubmission.findFirst({
+            where: {
+                flowId: flow.id,
+                userId,
+                whatsappMessageId: { startsWith: 'flow_ep_' },
+                submittedAt: { gte: new Date(Date.now() - 2 * 60 * 1000) },
+            },
+            orderBy: { submittedAt: 'desc' },
+            select: { id: true, contactId: true },
+        });
+        if (recentEndpointSubmission) {
+            if (!recentEndpointSubmission.contactId) {
+                await prisma.whatsAppFlowSubmission.update({
+                    where: { id: recentEndpointSubmission.id },
+                    data: {
+                        contactId: contact.id,
+                        contactPhone: contact.phoneNumber,
+                        contactName: contact.customName || contact.whatsappName || undefined,
+                        contextMessageId,
+                    },
+                }).catch(() => {});
+            }
+            return null;
+        }
+    }
+
     const insertedCount = await prisma.$executeRaw`
         INSERT INTO "whatsapp_flow_submissions" (
             "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",
@@ -129,6 +162,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
     if (insertedCount === 0) return null;
 
     return {
+        flowId: flow.id,
         flowName: flow.name,
         ownerEmail: flow.owner.email,
         ownerName: flow.owner.name,
@@ -508,6 +542,20 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 reactions: filtered,
                                 timestamp: messageTimestamp.toISOString(),
                             });
+
+                            if (emoji) {
+                                void notifyNewIncomingReaction({
+                                    recipientUserId: targetMessage.userId || businessOwnerId,
+                                    senderId: existingContact.id,
+                                    senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+                                    conversationId: targetMessage.contactId || existingContact.id,
+                                    messageId: targetMessage.id,
+                                    emoji,
+                                    reactionTimestamp: messageTimestamp.toISOString(),
+                                }).catch((pushErr) => {
+                                    console.warn('[API Webhook POST] Reaction push delivery warning:', pushErr?.message || pushErr);
+                                });
+                            }
                         } catch (reactionErr) {
                             console.error('[API Webhook POST] Error updating message reaction:', reactionErr);
                         }
@@ -567,14 +615,9 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                     content = '📋 Flow Submission Received';
                                 }
 
-                                messageType = 'flow';
-                                mediaData = {
-                                    type: 'flow',
-                                    flow_submission: true,
-                                    response_data: parsedResponse,
-                                };
+                                let submission = null;
                                 try {
-                                    const submission = await storeFlowSubmission({
+                                    submission = await storeFlowSubmission({
                                         message,
                                         userId: businessOwnerId,
                                         contact: existingContact,
@@ -590,6 +633,15 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 } catch (flowError) {
                                     console.error('[API Webhook Flow] Failed to store Flow submission:', flowError);
                                 }
+
+                                messageType = 'flow';
+                                mediaData = {
+                                    type: 'flow',
+                                    flow_submission: true,
+                                    response_data: parsedResponse,
+                                    flow_name: submission?.flowName || null,
+                                    flow_id: submission?.flowId || null,
+                                };
                             } else if (message.interactive?.button_reply?.title) {
                                 content = message.interactive.button_reply.title;
                                 messageType = 'text';
@@ -645,6 +697,17 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 reactions: savedMessage.reactions,
                                 status: 'delivered',
                             },
+                        });
+
+                        void notifyNewIncomingMessage({
+                            recipientUserId: businessOwnerId,
+                            senderId: existingContact.id,
+                            senderName: existingContact.customName || existingContact.whatsappName || cleanPhone,
+                            messagePreview: savedMessage.content,
+                            conversationId: existingContact.id,
+                            messageId: savedMessage.id,
+                        }).catch((pushErr) => {
+                            console.warn('[API Webhook POST] Message push delivery warning:', pushErr?.message || pushErr);
                         });
                     } catch (err) {
                         console.error('[API Webhook POST] Error upserting message:', err);

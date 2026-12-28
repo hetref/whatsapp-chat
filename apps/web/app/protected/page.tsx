@@ -9,6 +9,13 @@ import { AlertCircle, Settings } from "lucide-react";
 import Link from "next/link";
 import { useSubscriptionStatus } from "@/components/subscription-guard";
 import type { BroadcastRecipient, BroadcastStats } from "@/components/chat/broadcast-info-dialog";
+import { useConversationRealtime } from "@/hooks/use-conversation-realtime";
+import {
+  applyRealtimeReaction,
+  applyRealtimeStatus,
+  mapRealtimeMessageToUi,
+  mergeRealtimeMessage,
+} from "@/lib/realtime-shared";
 
 interface ChatUser {
   id: string;
@@ -118,12 +125,15 @@ export default function ChatPage() {
     return filtered;
   }, [normalizeReactions]);
 
+  const userId = user?.id ?? null;
+  const selectedUserId = selectedUser?.id ?? null;
+
   const refreshMessages = useCallback(async () => {
-    if (!selectedUser || !user) return;
+    if (!selectedUserId || !userId) return;
 
     try {
-      const response = await fetch(`/api/messages?conversationId=${selectedUser.id}&limit=50`, {
-        headers: user?.id ? { 'x-user-id': user.id } : undefined,
+      const response = await fetch(`/api/messages?conversationId=${selectedUserId}&limit=50`, {
+        headers: { 'x-user-id': userId },
       });
       const result = await response.json();
 
@@ -132,7 +142,7 @@ export default function ChatPage() {
           .filter((msg: Message) => msg.message_type !== 'reaction' && msg.content !== '[reaction]')
           .map((msg: Message) => ({
             ...msg,
-            is_sent_by_me: msg.sender_id === user.id,
+            is_sent_by_me: msg.sender_id === userId,
           }));
 
         setMessages((prevMessages) => {
@@ -157,7 +167,7 @@ export default function ChatPage() {
       console.error('Error fetching messages:', error);
       setMessages([]);
     }
-  }, [selectedUser, user]);
+  }, [selectedUserId, userId]);
 
   // Define handleBackToUsers early so it can be used in useEffect
   const handleBackToUsers = useCallback(() => {
@@ -221,11 +231,11 @@ export default function ChatPage() {
 
   // Fetch users using API with useCallback so it can be called on message dispatch
   const fetchUsers = useCallback(async () => {
-    if (!user) return;
+    if (!userId) return;
 
     try {
       const response = await fetch('/api/conversations', {
-        headers: user?.id ? { 'x-user-id': user.id } : undefined,
+        headers: { 'x-user-id': userId },
       });
       const result = await response.json();
 
@@ -249,7 +259,17 @@ export default function ChatPage() {
         setSelectedUser((prev) => {
           if (!prev) return null;
           const updated = transformedUsers.find(u => u.id === prev.id);
-          return updated ? { ...prev, ...updated } : prev;
+          if (!updated) return prev;
+          if (
+            prev.last_message === updated.last_message &&
+            prev.last_message_time === updated.last_message_time &&
+            prev.unread_count === updated.unread_count &&
+            prev.custom_name === updated.custom_name &&
+            prev.whatsapp_name === updated.whatsapp_name
+          ) {
+            return prev;
+          }
+          return { ...prev, ...updated };
         });
       } else {
         console.error('Error fetching conversations:', result.error);
@@ -257,121 +277,74 @@ export default function ChatPage() {
     } catch (error) {
       console.error('Error fetching conversations:', error);
     }
-  }, [user]);
+  }, [userId]);
 
-  // Set up polling for user conversations
+  // Initial conversation list load & tab visibility recovery (replaces periodic polling)
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
 
-    // Initial fetch
     fetchUsers();
 
-    // Set up polling for updates
-    const interval = setInterval(fetchUsers, 10000); // Poll every 10 seconds
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchUsers();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [user, fetchUsers]);
+  }, [userId, fetchUsers]);
 
-  // Subscribe to messages for selected user with improved real-time handling
+  const fetchBroadcastMessages = useCallback(async () => {
+    if (!broadcastGroupId || !userId) return;
+    try {
+      const queryParams = `?userId=${encodeURIComponent(userId)}`;
+      const response = await fetch(`/api/groups/${broadcastGroupId}/messages${queryParams}`, {
+        headers: { 'x-user-id': userId },
+      });
+      const result = await response.json();
+
+      if (response.ok && result.success) {
+        setMessages((prevMessages) => {
+          const optimisticMessages = prevMessages.filter(msg => msg.isOptimistic);
+          const fetchedMessages = result.messages || [];
+
+          if (fetchedMessages.length === 0 && optimisticMessages.length > 0) {
+            return optimisticMessages;
+          }
+
+          const fetchedIds = new Set(fetchedMessages.map((m: Message) => m.id));
+          const remainingOptimistic = optimisticMessages.filter(m => !fetchedIds.has(m.id));
+          const combined = [...fetchedMessages, ...remainingOptimistic];
+          const seen = new Set<string>();
+          return combined.filter((m) => {
+            if (!m.id) return true;
+            if (seen.has(m.id)) return false;
+            seen.add(m.id);
+            return true;
+          });
+        });
+      } else {
+        console.error('Failed to fetch broadcast messages:', result.error);
+      }
+    } catch (error) {
+      console.error('Error fetching broadcast messages:', error);
+    }
+  }, [broadcastGroupId, userId]);
+
+  // Initial message history load for selected direct conversation + explicit send refresh
   useEffect(() => {
-    if (!selectedUser || !user) {
-      setMessages([]);
+    if (!selectedUserId || !userId) {
+      if (!broadcastGroupId) {
+        setMessages([]);
+      }
       return;
     }
 
     refreshMessages();
-
-    // Set up polling for message updates as resilient fallback
-    const interval = setInterval(refreshMessages, 4000); // Poll every 4 seconds
-
-    // Real-time SSE stream for instantaneous status marks and incoming messages
-    let eventSource: EventSource | null = null;
-    try {
-      const sseUrl = `/api/messages/stream?conversationId=${encodeURIComponent(selectedUser.id)}${user?.id ? `&userId=${encodeURIComponent(user.id)}` : ''}`;
-      eventSource = new EventSource(sseUrl);
-
-      eventSource.onmessage = (event) => {
-        try {
-          if (!event.data) return;
-          const data = JSON.parse(event.data);
-
-          if (data.type === 'status_update' && data.messageId) {
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === data.messageId
-                  ? {
-                      ...msg,
-                      status: data.status,
-                      delivered_at: data.deliveredAt || msg.delivered_at,
-                      read_at: data.readAt || msg.read_at,
-                      error_message: data.errorMessage || msg.error_message,
-                      is_read: data.status === 'read' ? true : msg.is_read,
-                    }
-                  : msg
-              )
-            );
-          } else if (data.type === 'reaction_update' && data.messageId) {
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === data.messageId
-                  ? {
-                      ...msg,
-                      reactions: data.reactions,
-                    }
-                  : msg
-              )
-            );
-          } else if (data.type === 'new_message' && data.message) {
-            if (data.message.message_type === 'reaction' || data.message.content === '[reaction]') {
-              return;
-            }
-            setMessages((prev) => {
-              if (prev.some((m) => m.id === data.message.id)) return prev;
-              const isSentByMe = data.message.sender_id === user.id;
-              // If sent by me, remove any matching optimistic message
-              let list = prev;
-              if (isSentByMe) {
-                const optIndex = list.findIndex(
-                  (m) => m.isOptimistic && (m.content === data.message.content || m.id.startsWith('optimistic_'))
-                );
-                if (optIndex !== -1) {
-                  list = list.filter((_, i) => i !== optIndex);
-                }
-              }
-              const nextList = [
-                ...list,
-                {
-                  ...data.message,
-                  is_sent_by_me: isSentByMe,
-                },
-              ];
-              // Ensure unique IDs
-              const seen = new Set<string>();
-              return nextList.filter((m) => {
-                if (!m.id) return true;
-                if (seen.has(m.id)) return false;
-                seen.add(m.id);
-                return true;
-              });
-            });
-            fetchUsers();
-          }
-        } catch {
-          // ignore parse errors
-        }
-      };
-
-      eventSource.onerror = () => {
-        if (eventSource) {
-          eventSource.close();
-          eventSource = null;
-        }
-      };
-    } catch {
-      // SSE not supported or blocked, polling continues
-    }
 
     const handleMessageSent = () => {
       refreshMessages();
@@ -380,100 +353,76 @@ export default function ChatPage() {
     window.addEventListener('whatsapp:message-sent', handleMessageSent);
 
     return () => {
-      clearInterval(interval);
-      if (eventSource) {
-        eventSource.close();
-      }
       window.removeEventListener('whatsapp:message-sent', handleMessageSent);
     };
-  }, [selectedUser, user, refreshMessages, fetchUsers]);
+  }, [selectedUserId, broadcastGroupId, userId, refreshMessages, fetchUsers]);
 
-  // Fetch broadcast messages when broadcast group is selected
+  // Initial message history load when broadcast group is selected
   useEffect(() => {
-    if (!broadcastGroupId || !user) {
-      // Clear messages if no broadcast group is selected
-      if (!selectedUser) {
+    if (!broadcastGroupId || !userId) {
+      if (!selectedUserId) {
         setMessages([]);
       }
       return;
     }
 
-    const fetchBroadcastMessages = async () => {
-      try {
-        const queryParams = user?.id ? `?userId=${encodeURIComponent(user.id)}` : '';
-        const response = await fetch(`/api/groups/${broadcastGroupId}/messages${queryParams}`, {
-          headers: user?.id ? { 'x-user-id': user.id } : undefined,
-        });
-        const result = await response.json();
-
-        if (response.ok && result.success) {
-          // Preserve optimistic messages during polling updates
-          setMessages((prevMessages) => {
-            const optimisticMessages = prevMessages.filter(msg => msg.isOptimistic);
-            const fetchedMessages = result.messages || [];
-
-            if (fetchedMessages.length === 0 && optimisticMessages.length > 0) {
-              return optimisticMessages;
-            }
-
-            // Combine real messages with optimistic ones, avoiding duplicates
-            const fetchedIds = new Set(fetchedMessages.map((m: Message) => m.id));
-            const remainingOptimistic = optimisticMessages.filter(m => !fetchedIds.has(m.id));
-            const combined = [...fetchedMessages, ...remainingOptimistic];
-            const seen = new Set<string>();
-            return combined.filter((m) => {
-              if (!m.id) return true;
-              if (seen.has(m.id)) return false;
-              seen.add(m.id);
-              return true;
-            });
-          });
-        } else {
-          console.error('Failed to fetch broadcast messages:', result.error);
-        }
-      } catch (error) {
-        console.error('Error fetching broadcast messages:', error);
-      }
-    };
-
     fetchBroadcastMessages();
+  }, [broadcastGroupId, userId, selectedUserId, fetchBroadcastMessages]);
 
-    // Set up polling for broadcast message updates
-    const interval = setInterval(fetchBroadcastMessages, 4000); // Poll every 4 seconds
+  // Real-time Upstash Redis subscription scoped strictly to the active conversation
+  const activeConversationId = selectedUserId || broadcastGroupId;
 
-    // SSE connection for broadcast status updates
-    let eventSource: EventSource | null = null;
-    try {
-      const sseUrl = `/api/messages/stream?conversationId=${encodeURIComponent(broadcastGroupId)}${user?.id ? `&userId=${encodeURIComponent(user.id)}` : ''}`;
-      eventSource = new EventSource(sseUrl);
-      eventSource.onmessage = (event) => {
-        try {
-          if (!event.data) return;
-          const data = JSON.parse(event.data);
-          if (data.type === 'status_update' || data.type === 'new_message') {
-            fetchBroadcastMessages();
-          }
-        } catch {
-          // ignore
-        }
-      };
-      eventSource.onerror = () => {
-        if (eventSource) {
-          eventSource.close();
-          eventSource = null;
-        }
-      };
-    } catch {
-      // ignore
-    }
-
-    return () => {
-      clearInterval(interval);
-      if (eventSource) {
-        eventSource.close();
+  const { status: realtimeStatus } = useConversationRealtime({
+    conversationId: activeConversationId,
+    enabled: Boolean(userId && activeConversationId),
+    onMessage: (payload) => {
+      if (!userId) return;
+      if (broadcastGroupId && !selectedUserId) {
+        fetchBroadcastMessages();
+        return;
       }
-    };
-  }, [broadcastGroupId, user, selectedUser]);
+
+      const mapped = mapRealtimeMessageToUi(payload, userId);
+      if (!mapped) return;
+
+      setMessages((prev) => mergeRealtimeMessage(prev, mapped));
+      setUsers((prev) => {
+        const idx = prev.findIndex((u) => u.id === payload.conversationId);
+        if (idx === -1) {
+          void fetchUsers();
+          return prev;
+        }
+        return prev.map((u) =>
+          u.id === payload.conversationId
+            ? {
+                ...u,
+                last_message: mapped.content,
+                last_message_time: mapped.timestamp,
+                last_message_type: mapped.message_type,
+                last_message_sender: mapped.sender_id,
+              }
+            : u
+        );
+      });
+    },
+    onStatus: (statusEvent) => {
+      setMessages((prev) => applyRealtimeStatus(prev, statusEvent));
+      if (broadcastGroupId && !selectedUserId) {
+        fetchBroadcastMessages();
+      }
+    },
+    onReaction: (reactionEvent) => {
+      setMessages((prev) => applyRealtimeReaction(prev, reactionEvent));
+    },
+    onReconnected: () => {
+      if (selectedUserId) {
+        refreshMessages();
+      } else if (broadcastGroupId) {
+        fetchBroadcastMessages();
+      }
+      fetchUsers();
+    },
+  });
 
   // Handle user selection and mark messages as read
   const handleUserSelect = async (selectedUser: ChatUser) => {
@@ -1024,6 +973,7 @@ export default function ChatPage() {
               messagingDisabled={isMessagingDisabled}
               messagingDisabledReason={effectiveDisabledReason}
               whatsappAccessToken={whatsappAccessToken}
+              realtimeStatus={realtimeStatus}
             />
           </div>
         </>
@@ -1070,6 +1020,7 @@ export default function ChatPage() {
                 messagingDisabled={isMessagingDisabled}
                 messagingDisabledReason={effectiveDisabledReason}
                 whatsappAccessToken={whatsappAccessToken}
+                realtimeStatus={realtimeStatus}
               />
             </div>
           )}

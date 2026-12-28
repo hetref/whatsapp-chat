@@ -18,6 +18,12 @@ import {
   updateFlow,
 } from "@/lib/flows/flow-store";
 import { FLOW_CATEGORIES, type FlowCategory } from "@/lib/flows/flow-types";
+import {
+  generateFlowKeyPair,
+  uploadEncryptedFlowKeysToS3,
+  registerMetaPublicKey,
+  getDecryptedFlowPrivateKey,
+} from "@/lib/flows/flow-s3-key";
 
 export const runtime = "nodejs";
 
@@ -66,7 +72,12 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
 
     const settings = await prisma.userSettings.findUnique({
       where: { id: userId },
-      select: { accessToken: true, businessAccountId: true, apiVersion: true },
+      select: {
+        accessToken: true,
+        businessAccountId: true,
+        apiVersion: true,
+        phoneNumberId: true,
+      },
     });
     if (!settings?.accessToken || !settings.businessAccountId) {
       return NextResponse.json({
@@ -145,6 +156,41 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       metaFlowId,
       accessToken: settings.accessToken,
     });
+
+    // Ensure Flow has encrypted RSA keys on S3 and registered on Meta
+    try {
+      let privateKey: string | null = null;
+      try {
+        privateKey = await getDecryptedFlowPrivateKey({ userId, flowId: id });
+      } catch {
+        privateKey = null;
+      }
+
+      if (!privateKey) {
+        const { privateKeyPem, publicKeyPem } = generateFlowKeyPair();
+        if (settings.phoneNumberId) {
+          try {
+            await registerMetaPublicKey({
+              accessToken: settings.accessToken,
+              phoneNumberId: settings.phoneNumberId,
+              apiVersion,
+              publicKeyPem,
+            });
+          } catch (metaErr) {
+            console.warn("[Flows Publish] Meta public key registration warning:", metaErr);
+          }
+        }
+        await uploadEncryptedFlowKeysToS3({
+          userId,
+          flowId: id,
+          metaFlowId,
+          privateKeyPem,
+          publicKeyPem,
+        });
+      }
+    } catch (keyErr) {
+      console.error("[Flows Publish] Failed to ensure encrypted keys on S3:", keyErr);
+    }
 
     const publishedFlow = await updateFlow(userId, id, {
       businessAccountId: settings.businessAccountId,

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateApiRequest, createErrorResponse, createSuccessResponse } from '@/lib/api-middleware';
 import { prisma } from '@/lib/prisma';
+import { publishChatMessageEvent } from '@/lib/realtime';
+import { serializeMediaData } from '@/lib/realtime-shared';
 
 /**
  * POST /api/wc/messages/text
@@ -128,7 +130,7 @@ export async function POST(request: NextRequest) {
 
         // Store message in database
         try {
-            await prisma.message.create({
+            const savedMessage = await prisma.message.create({
                 data: {
                     id: messageId || `wc_text_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
                     userId: userId,
@@ -139,6 +141,19 @@ export async function POST(request: NextRequest) {
                     isRead: true,
                     messageType: 'text'
                 }
+            });
+
+            await publishChatMessageEvent({
+                id: savedMessage.id,
+                conversationId: savedMessage.contactId || contact.id,
+                senderId: savedMessage.userId,
+                receiverId: savedMessage.contactId || contact.id,
+                content: savedMessage.content,
+                createdAt: savedMessage.timestamp.toISOString(),
+                isSentByMe: savedMessage.isSentByMe,
+                messageType: savedMessage.messageType,
+                mediaData: serializeMediaData(savedMessage.mediaData),
+                status: savedMessage.status ?? null,
             });
         } catch (dbError) {
             console.error('[WC API] Error storing message in database:', dbError);

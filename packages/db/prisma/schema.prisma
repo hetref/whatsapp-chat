@@ -43,8 +43,9 @@ model User {
   groups          ChatGroup[] // Broadcast groups owned by this user
   settings        UserSettings? // WhatsApp API settings for this user
   apiKeys         ApiKey[] // API keys for this user
-  mediaFiles      MediaFile[] // Media files uploaded by this user
-  flows           WhatsAppFlow[]
+  mediaFiles       MediaFile[] // Media files uploaded by this user
+  flows            WhatsAppFlow[]
+  pushDeviceTokens PushDeviceToken[] // Registered Expo push device tokens
 
   // SaaS Relations
   subscription Subscription? // User's subscription (null until first payment)
@@ -450,4 +451,63 @@ model Verification {
 
   @@index([identifier])
   @@map("verifications")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Expo Push Notifications
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum PushReceiptStatus {
+  PENDING
+  DELIVERED
+  ERROR
+  EXPIRED
+}
+
+/// Registered mobile device Expo Push Tokens owned by a platform user.
+model PushDeviceToken {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @map("user_id") @db.Text
+  token          String    @unique @db.Text
+  platform       String    @db.VarChar(16)
+  deviceName     String?   @map("device_name") @db.VarChar(120)
+  appVersion     String?   @map("app_version") @db.VarChar(32)
+  isActive       Boolean   @default(true) @map("is_active")
+  lastSeenAt     DateTime  @default(now()) @map("last_seen_at")
+  disabledAt     DateTime? @map("disabled_at")
+  disabledReason String?   @map("disabled_reason") @db.VarChar(120)
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  user     User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  receipts PushNotificationReceipt[]
+
+  @@index([userId, isActive], name: "idx_push_device_tokens_user_active")
+  @@map("push_device_tokens")
+}
+
+/// Persistent Expo Push receipt & deduplication log for delivery verification.
+model PushNotificationReceipt {
+  id             String            @id @default(uuid()) @db.Uuid
+  deviceTokenId  String            @map("device_token_id") @db.Uuid
+  ticketId       String?           @unique @map("ticket_id") @db.Text
+  eventKey       String            @map("event_key") @db.Text
+  eventType      String            @map("event_type") @db.VarChar(24)
+  conversationId String            @map("conversation_id") @db.Text
+  messageId      String            @map("message_id") @db.Text
+  status         PushReceiptStatus @default(PENDING)
+  errorCode      String?           @map("error_code") @db.VarChar(64)
+  errorMessage   String?           @map("error_message") @db.Text
+  attempts       Int               @default(0)
+  nextCheckAt    DateTime          @default(now()) @map("next_check_at")
+  checkedAt      DateTime?         @map("checked_at")
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+
+  deviceToken PushDeviceToken @relation(fields: [deviceTokenId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceTokenId, eventKey], name: "push_receipts_device_event_key")
+  @@index([status, nextCheckAt], name: "idx_push_receipts_status_next_check")
+  @@index([deviceTokenId], name: "idx_push_receipts_device_token_id")
+  @@map("push_notification_receipts")
 }

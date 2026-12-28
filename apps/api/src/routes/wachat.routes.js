@@ -107,7 +107,7 @@ function extractVariables(text) {
     return variables.sort((a, b) => a - b);
 }
 
-function validateTemplateComponents(components) {
+function validateTemplateComponents(components, category) {
     if (!Array.isArray(components) || components.length === 0) {
         return 'Components array is required and cannot be empty';
     }
@@ -116,6 +116,7 @@ function validateTemplateComponents(components) {
     let headerCount = 0;
     let footerCount = 0;
     let buttonsCount = 0;
+    let hasCopyCodeButton = false;
 
     for (const component of components) {
         if (!component.type) {
@@ -143,6 +144,7 @@ function validateTemplateComponents(components) {
             }
             case 'BODY': {
                 hasBody = true;
+                if (category === 'AUTHENTICATION') break;
                 if (!component.text) return 'BODY component requires text field';
                 if (component.text.length > 1024) return 'BODY text must be 1024 characters or less';
                 const bodyVariables = extractVariables(component.text);
@@ -159,6 +161,12 @@ function validateTemplateComponents(components) {
             case 'FOOTER': {
                 footerCount += 1;
                 if (footerCount > 1) return 'Only one FOOTER component is allowed';
+                if (category === 'AUTHENTICATION' && component.code_expiration_minutes !== undefined) {
+                    if (!Number.isInteger(component.code_expiration_minutes) || component.code_expiration_minutes < 1 || component.code_expiration_minutes > 90) {
+                        return 'Authentication code expiration must be between 1 and 90 minutes';
+                    }
+                    break;
+                }
                 if (!component.text) return 'FOOTER component requires text field';
                 if (component.text.length > 60) return 'FOOTER text must be 60 characters or less';
                 if (extractVariables(component.text).length > 0) return 'FOOTER does not support variables';
@@ -171,9 +179,22 @@ function validateTemplateComponents(components) {
                     return 'BUTTONS component requires buttons array';
                 }
                 if (component.buttons.length > 10) return 'Maximum 10 buttons are allowed';
+                if (category === 'AUTHENTICATION' && component.buttons.length !== 1) {
+                    return 'Authentication templates require exactly one COPY_CODE button';
+                }
                 for (const button of component.buttons) {
                     if (!button.type || !button.text) return 'Button type and text are required';
                     if (button.text.length > 25) return 'Button text must be 25 characters or less';
+                    if (button.type === 'OTP') {
+                        if (category !== 'AUTHENTICATION' || button.otp_type !== 'COPY_CODE') {
+                            return 'Authentication templates support only the COPY_CODE OTP button';
+                        }
+                        hasCopyCodeButton = true;
+                        continue;
+                    }
+                    if (category === 'AUTHENTICATION') {
+                        return 'Authentication templates support only the COPY_CODE OTP button';
+                    }
                     if (button.type === 'URL' && !button.url) return 'URL button requires url field';
                     if (button.type === 'PHONE_NUMBER' && !button.phone_number) return 'PHONE_NUMBER button requires phone_number field';
                     if (button.type === 'FLOW') {
@@ -192,6 +213,9 @@ function validateTemplateComponents(components) {
     }
 
     if (!hasBody) return 'BODY component is required';
+    if (category === 'AUTHENTICATION' && !hasCopyCodeButton) {
+        return 'Authentication templates require one COPY_CODE OTP button';
+    }
     return null;
 }
 
@@ -2253,6 +2277,13 @@ router.post('/templates/create', async (req, res, next) => {
                                 phone_number: String(button.phone_number || '').trim(),
                             };
                         }
+                        if (button.type === 'OTP') {
+                            return {
+                                type: 'OTP',
+                                otp_type: button.otp_type,
+                                text: String(button.text || '').trim(),
+                            };
+                        }
                         return {
                             type: 'QUICK_REPLY',
                             text: String(button.text || '').trim(),
@@ -2265,7 +2296,7 @@ router.post('/templates/create', async (req, res, next) => {
             templateData.components = processedComponents;
         }
 
-        const validationError = validateTemplateComponents(templateData.components);
+        const validationError = validateTemplateComponents(templateData.components, templateData.category);
         if (validationError) {
             res.status(400).json({ error: 'Invalid components', message: validationError, processedByNewBackend: true });
             return;
