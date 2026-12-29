@@ -45,6 +45,7 @@ model User {
   apiKeys         ApiKey[] // API keys for this user
   mediaFiles       MediaFile[] // Media files uploaded by this user
   flows            WhatsAppFlow[]
+  campaigns        Campaign[] // Marketing & enquiry campaigns
   pushDeviceTokens PushDeviceToken[] // Registered Expo push device tokens
 
   // SaaS Relations
@@ -75,8 +76,9 @@ model Contact {
   // Relations
   owner            User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages         Message[] // All messages for this contact
-  flowSubmissions  WhatsAppFlowSubmission[]
-  groupMemberships GroupMember[] // Group memberships for this contact
+  flowSubmissions    WhatsAppFlowSubmission[]
+  campaignRecipients CampaignRecipient[] // Campaign participation & funnel history
+  groupMemberships   GroupMember[] // Group memberships for this contact
 
   @@unique([userId, phoneNumber], name: "contacts_user_id_phone_number_key")
   @@index([userId], name: "idx_contacts_user_id")
@@ -228,9 +230,10 @@ model WhatsAppFlowSubmission {
   responseData      Json     @map("response_data")
   submittedAt       DateTime @default(now()) @map("submitted_at")
 
-  flow    WhatsAppFlow @relation(fields: [flowId], references: [id], onDelete: Cascade)
-  owner   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  contact Contact?     @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  flow               WhatsAppFlow        @relation(fields: [flowId], references: [id], onDelete: Cascade)
+  owner              User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contact            Contact?            @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  campaignRecipients CampaignRecipient[]
 
   @@index([userId, flowId, submittedAt(sort: Desc)], name: "idx_flow_submissions_user_flow_date")
   @@index([contactId], name: "idx_flow_submissions_contact_id")
@@ -510,4 +513,188 @@ model PushNotificationReceipt {
   @@index([status, nextCheckAt], name: "idx_push_receipts_status_next_check")
   @@index([deviceTokenId], name: "idx_push_receipts_device_token_id")
   @@map("push_notification_receipts")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Campaigns Module (Generalized Template -> Rules -> Flow/Action -> Analytics)
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum CampaignStatus {
+  DRAFT
+  SCHEDULED
+  SENDING
+  PAUSED
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+enum CampaignRuleTriggerType {
+  BUTTON_CLICK
+  KEYWORD
+  ANY_REPLY
+}
+
+enum CampaignRuleActionType {
+  SEND_FLOW
+  SEND_TEXT
+  SEND_TEMPLATE
+  NO_ACTION
+}
+
+enum CampaignDeliveryStatus {
+  PENDING
+  SENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  SKIPPED
+}
+
+enum CampaignOutcome {
+  NO_REPLY
+  REPLIED_OTHER
+  NOT_INTERESTED
+  INTERESTED
+  FLOW_SENT
+  FORM_SUBMITTED
+}
+
+/// A generalized WhatsApp campaign with per-recipient variable mapping, branching rules, and funnel analytics.
+model Campaign {
+  id                 String         @id @default(uuid()) @db.Uuid
+  userId             String         @map("user_id") @db.Text
+  name               String         @db.VarChar(120)
+  description        String?        @db.VarChar(1000)
+  status             CampaignStatus @default(DRAFT)
+
+  // Initial outbound template configuration
+  templateName       String         @map("template_name") @db.Text
+  templateLanguage   String         @default("en_US") @map("template_language") @db.VarChar(32)
+  templateCategory   String?        @map("template_category") @db.VarChar(32)
+  templateSnapshot   Json           @map("template_snapshot")
+  variableMapping    Json           @default("{}") @map("variable_mapping")
+  mediaUrl           String?        @map("media_url") @db.Text
+  mediaId            String?        @map("media_id") @db.Text
+
+  // Dispatch / rate limiting configuration
+  batchSize          Int            @default(10) @map("batch_size")
+  batchDelaySec      Int            @default(3) @map("batch_delay_sec")
+  perMessageDelayMs  Int            @default(350) @map("per_message_delay_ms")
+
+  // Follow-up & integrations
+  followUpDelayHours Int            @default(24) @map("follow_up_delay_hours")
+  webhookUrl         String?        @map("webhook_url") @db.Text
+  webhookSecret      String?        @map("webhook_secret") @db.Text
+  pushAlertsEnabled  Boolean        @default(true) @map("push_alerts_enabled")
+  emailAlertsEnabled Boolean        @default(true) @map("email_alerts_enabled")
+
+  // Lifecycle timestamps
+  scheduledAt        DateTime?      @map("scheduled_at")
+  startedAt          DateTime?      @map("started_at")
+  pausedAt           DateTime?      @map("paused_at")
+  completedAt        DateTime?      @map("completed_at")
+  createdAt          DateTime       @default(now()) @map("created_at")
+  updatedAt          DateTime       @updatedAt @map("updated_at")
+
+  owner      User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rules      CampaignRule[]
+  recipients CampaignRecipient[]
+  events     CampaignEvent[]
+
+  @@index([userId, createdAt(sort: Desc)], name: "idx_campaigns_user_created")
+  @@index([userId, status], name: "idx_campaigns_user_status")
+  @@index([status, scheduledAt], name: "idx_campaigns_status_scheduled")
+  @@map("campaigns")
+}
+
+/// Branching automation rule evaluated when a campaign recipient clicks a button or replies.
+model CampaignRule {
+  id           String                  @id @default(uuid()) @db.Uuid
+  campaignId   String                  @map("campaign_id") @db.Uuid
+  priority     Int                     @default(0)
+  name         String?                 @db.VarChar(120)
+  triggerType  CampaignRuleTriggerType @map("trigger_type")
+  triggerValue String?                 @map("trigger_value") @db.Text
+  outcomeLabel CampaignOutcome         @default(REPLIED_OTHER) @map("outcome_label")
+  actionType   CampaignRuleActionType  @default(NO_ACTION) @map("action_type")
+  actionConfig Json                    @default("{}") @map("action_config")
+  isActive     Boolean                 @default(true) @map("is_active")
+  createdAt    DateTime                @default(now()) @map("created_at")
+  updatedAt    DateTime                @updatedAt @map("updated_at")
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, priority], name: "idx_campaign_rules_campaign_priority")
+  @@map("campaign_rules")
+}
+
+/// One row per recipient per campaign — stores exact correlation keys and funnel state for O(1) analytics.
+model CampaignRecipient {
+  id                String                 @id @default(uuid()) @db.Uuid
+  campaignId        String                 @map("campaign_id") @db.Uuid
+  contactId         String?                @map("contact_id") @db.Uuid
+  phoneNumber       String                 @map("phone_number") @db.Text
+  contactName       String?                @map("contact_name") @db.Text
+  variables         Json                   @default("{}")
+  customFields      Json                   @default("{}") @map("custom_fields")
+
+  // Exact correlation keys
+  outboundMessageId String?                @unique @map("outbound_message_id") @db.Text
+  flowMessageId     String?                @unique @map("flow_message_id") @db.Text
+  flowToken         String?                @unique @map("flow_token") @db.Text
+  matchedRuleId     String?                @map("matched_rule_id") @db.Uuid
+  flowSubmissionId  String?                @map("flow_submission_id") @db.Uuid
+
+  // Funnel state
+  deliveryStatus    CampaignDeliveryStatus @default(PENDING) @map("delivery_status")
+  outcome           CampaignOutcome        @default(NO_REPLY)
+  clickedButton     String?                @map("clicked_button") @db.Text
+  lastReplyText     String?                @map("last_reply_text") @db.Text
+  errorMessage      String?                @map("error_message") @db.Text
+  attempts          Int                    @default(0)
+
+  // Funnel timestamps
+  sentAt            DateTime?              @map("sent_at")
+  deliveredAt       DateTime?              @map("delivered_at")
+  readAt            DateTime?              @map("read_at")
+  firstReplyAt      DateTime?              @map("first_reply_at")
+  buttonClickedAt   DateTime?              @map("button_clicked_at")
+  flowSentAt        DateTime?              @map("flow_sent_at")
+  flowSubmittedAt   DateTime?              @map("flow_submitted_at")
+  failedAt          DateTime?              @map("failed_at")
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+
+  campaign       Campaign                @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact        Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  flowSubmission WhatsAppFlowSubmission? @relation(fields: [flowSubmissionId], references: [id], onDelete: SetNull)
+  events         CampaignEvent[]
+
+  @@unique([campaignId, phoneNumber], name: "campaign_recipients_campaign_phone_key")
+  @@index([campaignId, deliveryStatus], name: "idx_campaign_recipients_campaign_delivery")
+  @@index([campaignId, outcome], name: "idx_campaign_recipients_campaign_outcome")
+  @@index([contactId], name: "idx_campaign_recipients_contact_id")
+  @@index([flowSubmissionId], name: "idx_campaign_recipients_flow_submission_id")
+  @@map("campaign_recipients")
+}
+
+/// Append-only audit timeline and idempotency log for every event in a campaign recipient's journey.
+model CampaignEvent {
+  id          String   @id @default(uuid()) @db.Uuid
+  campaignId  String   @map("campaign_id") @db.Uuid
+  recipientId String   @map("recipient_id") @db.Uuid
+  eventType   String   @map("event_type") @db.VarChar(48)
+  dedupeKey   String?  @unique @map("dedupe_key") @db.Text
+  payload     Json     @default("{}")
+  occurredAt  DateTime @default(now()) @map("occurred_at")
+
+  campaign  Campaign          @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  recipient CampaignRecipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, occurredAt(sort: Desc)], name: "idx_campaign_events_campaign_date")
+  @@index([recipientId, occurredAt(sort: Asc)], name: "idx_campaign_events_recipient_date")
+  @@index([campaignId, eventType], name: "idx_campaign_events_campaign_type")
+  @@map("campaign_events")
 }

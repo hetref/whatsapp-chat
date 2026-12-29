@@ -8,6 +8,7 @@ import { auth } from './services/auth.service.js';
 import { createSecurityMiddleware } from './middleware/security.js';
 import { attachBetterAuthSession, resolveBetterAuthSession } from './middleware/better-auth.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
+import campaignsRouter from './routes/campaigns.routes.js';
 import flowEndpointRouter from './routes/flow-endpoint.routes.js';
 import mobileRouter from './routes/mobile.routes.js';
 import pushRouter from './routes/push.routes.js';
@@ -16,6 +17,7 @@ import razorpayRouter from './routes/razorpay.routes.js';
 import subscriptionRouter from './routes/subscription.routes.js';
 import wachatRouter from './routes/wachat.routes.js';
 import webhookRouter from './routes/webhook.routes.js';
+import { startCampaignDispatcher, stopCampaignDispatcher } from './services/campaign-dispatcher.service.js';
 import { syncFlowEndpointsOnMeta } from './services/flow-s3-key.service.js';
 import { ensureFlowTunnel } from './services/flow-tunnel.service.js';
 
@@ -71,6 +73,7 @@ app.use(express.json({ limit: '2mb' }));
 app.use('/api/webhook', webhookRouter);
 app.use('/api/flow-endpoint', flowEndpointRouter);
 app.use('/api', attachBetterAuthSession);
+app.use('/api/campaigns', campaignsRouter);
 app.use('/api', pushRouter);
 app.use('/api', mobileRouter);
 app.use('/api', razorpayRouter);
@@ -111,5 +114,9 @@ app.listen(port, async () => {
         await ensureFlowTunnel(process.env.NGROK_DOMAIN, port).catch(() => {});
     }
     syncFlowEndpointsOnMeta().catch(() => {});
+    startCampaignDispatcher();
 });
+
+process.on('SIGTERM', () => stopCampaignDispatcher());
+process.on('SIGINT', () => stopCampaignDispatcher());
 

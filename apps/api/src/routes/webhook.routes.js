@@ -4,6 +4,12 @@ import { prisma } from '@repo/db';
 import { chatEventBus } from '../services/event-bus.service.js';
 import { sendFlowSubmissionEmail } from '../services/email.service.js';
 import { notifyNewIncomingMessage, notifyNewIncomingReaction } from '../services/push.service.js';
+import {
+    handleCampaignFlowSubmission,
+    handleCampaignInboundEvent,
+    handleCampaignStatusEvent,
+    parseCampaignFlowToken,
+} from '../services/campaign-engine.service.js';
 
 const router = Router();
 
@@ -68,6 +74,9 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
 
     let flowMetaId = null;
     const contextMessageId = message.context?.id ? String(message.context.id) : null;
+    const rawFlowToken = typeof responseData.flow_token === 'string' ? responseData.flow_token : null;
+    const isCampaignFlowToken = Boolean(parseCampaignFlowToken(rawFlowToken));
+
     if (contextMessageId) {
         const originatingMessage = await prisma.message.findFirst({
             where: { id: contextMessageId, userId, isSentByMe: true },
@@ -77,24 +86,54 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
         const flowButtons = Array.isArray(mediaData?.buttons)
             ? mediaData.buttons.filter((button) => String(button?.type || '').toUpperCase() === 'FLOW' && button.flow_id)
             : [];
-        const token = typeof responseData.flow_token === 'string' ? responseData.flow_token : null;
-        if (token && flowButtons.some((button) => String(button.flow_id) === token)) {
-            flowMetaId = token;
+        if (rawFlowToken && flowButtons.some((button) => String(button.flow_id) === rawFlowToken)) {
+            flowMetaId = rawFlowToken;
         } else if (flowButtons.length === 1) {
             flowMetaId = String(flowButtons[0].flow_id);
+        } else if (mediaData?.flowId) {
+            flowMetaId = String(mediaData.flowId);
         }
     }
 
-    if (!flowMetaId && typeof responseData.flow_token === 'string' && responseData.flow_token !== 'unused') {
-        const tokenMatch = responseData.flow_token.match(/flow_(\d+)_/);
-        flowMetaId = tokenMatch ? tokenMatch[1] : responseData.flow_token;
+    if (!flowMetaId && isCampaignFlowToken) {
+        const cmpRecipient = await prisma.campaignRecipient.findFirst({
+            where: {
+                OR: [
+                    { flowToken: rawFlowToken },
+                    { id: parseCampaignFlowToken(rawFlowToken).recipientId },
+                ],
+                campaign: { userId },
+            },
+            select: { flowMessageId: true, matchedRuleId: true },
+        });
+        if (cmpRecipient?.matchedRuleId) {
+            const rule = await prisma.campaignRule.findUnique({
+                where: { id: cmpRecipient.matchedRuleId },
+                select: { actionConfig: true },
+            });
+            const cfg = parseJsonObject(rule?.actionConfig);
+            if (cfg?.metaFlowId) flowMetaId = String(cfg.metaFlowId);
+            else if (cfg?.flowId) flowMetaId = String(cfg.flowId);
+        }
+    }
+
+    if (!flowMetaId && rawFlowToken && rawFlowToken !== 'unused' && !isCampaignFlowToken) {
+        const tokenMatch = rawFlowToken.match(/flow_(\d+)_/);
+        flowMetaId = tokenMatch ? tokenMatch[1] : rawFlowToken;
     }
     if (!message.id || !contact?.id) return null;
 
     let flow = null;
     if (flowMetaId) {
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(flowMetaId);
         flow = await prisma.whatsAppFlow.findFirst({
-            where: { userId, metaFlowId: flowMetaId },
+            where: {
+                userId,
+                OR: [
+                    { metaFlowId: flowMetaId },
+                    ...(isUuid ? [{ id: flowMetaId }] : []),
+                ],
+            },
             select: {
                 id: true,
                 name: true,
@@ -102,7 +141,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
             },
         });
     }
-    if (!flow) {
+    if (!flow && !isCampaignFlowToken) {
         flow = await prisma.whatsAppFlow.findFirst({
             where: { userId },
             orderBy: { updatedAt: 'desc' },
@@ -147,12 +186,13 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
         }
     }
 
+    const submissionId = randomUUID();
     const insertedCount = await prisma.$executeRaw`
         INSERT INTO "whatsapp_flow_submissions" (
             "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",
             "context_message_id", "contact_phone", "contact_name", "response_data", "submitted_at"
         ) VALUES (
-            ${randomUUID()}::uuid, ${flow.id}::uuid, ${userId}, ${contact.id}::uuid,
+            ${submissionId}::uuid, ${flow.id}::uuid, ${userId}, ${contact.id}::uuid,
             ${String(message.id)}, ${contextMessageId}, ${contact.phoneNumber},
             ${contact.customName || contact.whatsappName || null},
             ${JSON.stringify(responseData)}::jsonb, ${submittedAt}
@@ -162,7 +202,10 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
     if (insertedCount === 0) return null;
 
     return {
+        id: submissionId,
         flowId: flow.id,
+        flowToken: rawFlowToken,
+        contextMessageId,
         flowName: flow.name,
         ownerEmail: flow.owner.email,
         ownerName: flow.owner.name,
@@ -263,6 +306,15 @@ async function processStatusUpdate(statusItem, metadata = null) {
     });
 
     if (!existingMessage) {
+        // Still forward to campaign engine in case a status webhook arrives just before message write
+        void handleCampaignStatusEvent({
+            messageId,
+            status: targetStatus,
+            timestamp: statusDate.toISOString(),
+            errorMessage: Array.isArray(statusItem.errors) && statusItem.errors[0]
+                ? (statusItem.errors[0].error_data?.details || statusItem.errors[0].message || statusItem.errors[0].title || `Error code ${statusItem.errors[0].code}`)
+                : null,
+        }).catch(() => {});
         return;
     }
 
@@ -327,6 +379,15 @@ async function processStatusUpdate(statusItem, metadata = null) {
             errorMessage: updated.errorMessage || null,
             recipientId: recipientId || null,
             timestamp: statusDate.toISOString(),
+        });
+
+        void handleCampaignStatusEvent({
+            messageId: updated.id,
+            status: targetStatus,
+            timestamp: statusDate.toISOString(),
+            errorMessage: updated.errorMessage || null,
+        }).catch((err) => {
+            console.warn('[API Webhook Campaign Status] Error:', err?.message || err);
         });
     } catch (err) {
         console.error(`[API Webhook Status] Error updating message status ${messageId}:`, err);
@@ -590,7 +651,13 @@ async function handleWebhookPost(req, res, pathToken = null) {
                             break;
                         case 'button':
                             content = message.button?.text || message.button?.payload || '[Button Reply]';
-                            messageType = 'text';
+                            messageType = 'button';
+                            mediaData = {
+                                type: 'button',
+                                text: message.button?.text || null,
+                                payload: message.button?.payload || null,
+                                context_id: message.context?.id ? String(message.context.id) : null,
+                            };
                             break;
                         case 'interactive':
                             if (message.interactive?.type === 'nfm_reply') {
@@ -624,6 +691,19 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                         submittedAt: messageTimestamp,
                                     });
                                     if (submission) {
+                                        void handleCampaignFlowSubmission({
+                                            flowSubmissionId: submission.id,
+                                            userId: businessOwnerId,
+                                            contactId: existingContact.id,
+                                            contactName: submission.contactName,
+                                            messageId: message.id,
+                                            contextMessageId: submission.contextMessageId,
+                                            flowToken: submission.flowToken,
+                                            responseData: parsedResponse || {},
+                                            submittedAt: messageTimestamp.toISOString(),
+                                        }).catch((cmpErr) => {
+                                            console.error('[API Webhook Campaign Flow] Failed to link submission:', cmpErr);
+                                        });
                                         try {
                                             await sendFlowSubmissionEmail(submission);
                                         } catch (emailError) {
@@ -638,19 +718,32 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                 mediaData = {
                                     type: 'flow',
                                     flow_submission: true,
+                                    flow_token: typeof parsedResponse?.flow_token === 'string' ? parsedResponse.flow_token : null,
                                     response_data: parsedResponse,
                                     flow_name: submission?.flowName || null,
                                     flow_id: submission?.flowId || null,
                                 };
                             } else if (message.interactive?.button_reply?.title) {
                                 content = message.interactive.button_reply.title;
-                                messageType = 'text';
+                                messageType = 'interactive';
+                                mediaData = {
+                                    type: 'button_reply',
+                                    id: message.interactive.button_reply.id || null,
+                                    title: message.interactive.button_reply.title,
+                                    context_id: message.context?.id ? String(message.context.id) : null,
+                                };
                             } else if (message.interactive?.list_reply?.title) {
                                 content = message.interactive.list_reply.title;
-                                messageType = 'text';
+                                messageType = 'interactive';
+                                mediaData = {
+                                    type: 'list_reply',
+                                    id: message.interactive.list_reply.id || null,
+                                    title: message.interactive.list_reply.title,
+                                    context_id: message.context?.id ? String(message.context.id) : null,
+                                };
                             } else {
                                 content = '[Interactive Response]';
-                                messageType = 'text';
+                                messageType = 'interactive';
                             }
                             break;
                         default:
@@ -709,6 +802,24 @@ async function handleWebhookPost(req, res, pathToken = null) {
                         }).catch((pushErr) => {
                             console.warn('[API Webhook POST] Message push delivery warning:', pushErr?.message || pushErr);
                         });
+
+                        if (message.type === 'button' || (message.type === 'interactive' && message.interactive?.type !== 'nfm_reply') || message.type === 'text') {
+                            void handleCampaignInboundEvent({
+                                userId: businessOwnerId,
+                                contactId: existingContact.id,
+                                contactName: existingContact.customName || existingContact.whatsappName || null,
+                                messageId: message.id,
+                                contextMessageId: message.context?.id ? String(message.context.id) : null,
+                                messageType: message.type === 'button' || message.interactive?.button_reply || message.interactive?.list_reply ? 'button' : 'text',
+                                buttonText: message.button?.text || message.interactive?.button_reply?.title || message.interactive?.list_reply?.title || null,
+                                buttonPayload: message.button?.payload || null,
+                                buttonId: message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || null,
+                                text: message.type === 'text' ? (message.text?.body || '') : null,
+                                timestamp: messageTimestamp.toISOString(),
+                            }).catch((cmpErr) => {
+                                console.error('[API Webhook Campaign Inbound] Error:', cmpErr);
+                            });
+                        }
                     } catch (err) {
                         console.error('[API Webhook POST] Error upserting message:', err);
                     }

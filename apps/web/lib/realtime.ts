@@ -43,11 +43,23 @@ const chatReactionPayloadSchema = z.object({
   timestamp: z.string().min(1),
 });
 
+const campaignUpdatedPayloadSchema = z.object({
+  campaignId: z.string().min(1),
+  eventType: z.string().min(1),
+  recipientId: z.string().nullable().optional(),
+  outcome: z.string().nullable().optional(),
+  deliveryStatus: z.string().nullable().optional(),
+  timestamp: z.string().min(1),
+});
+
 export const realtimeSchema = {
   chat: {
     message: chatMessagePayloadSchema,
     status: chatStatusPayloadSchema,
     reaction: chatReactionPayloadSchema,
+  },
+  campaign: {
+    updated: campaignUpdatedPayloadSchema,
   },
 };
 
@@ -91,9 +103,19 @@ export function getConversationChannelName(conversationId: string): string {
   return `conversation-${conversationId}`;
 }
 
+export function getCampaignChannelName(campaignId: string): string {
+  return `campaign-${campaignId}`;
+}
+
 export function extractConversationIdFromChannel(channel: string): string | null {
   if (!channel.startsWith("conversation-")) return null;
   const id = channel.slice("conversation-".length).trim();
+  return id || null;
+}
+
+export function extractCampaignIdFromChannel(channel: string): string | null {
+  if (!channel.startsWith("campaign-")) return null;
+  const id = channel.slice("campaign-".length).trim();
   return id || null;
 }
 

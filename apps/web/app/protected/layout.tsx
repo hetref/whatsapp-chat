@@ -26,6 +26,7 @@ import {
   BadgeCheck,
   GitBranch,
   ClipboardList,
+  Megaphone,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -52,6 +53,13 @@ const navItems = [
     icon: Send,
     description: "Send bulk messages",
     requiresFeature: "bulkSend" as string | null,
+  },
+  {
+    name: "Campaigns",
+    path: "/protected/campaigns",
+    icon: Megaphone,
+    description: "Funnels, flows & analytics",
+    requiresFeature: null as string | null,
   },
   {
     name: "Templates",
@@ -195,7 +203,8 @@ export default function ProtectedLayout({
   }
 
   const isActive = (path: string) => {
-    return pathname === path;
+    if (path === "/protected") return pathname === path;
+    return pathname === path || pathname.startsWith(`${path}/`);
   };
 
   return (

@@ -1,6 +1,7 @@
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import {
+  extractCampaignIdFromChannel,
   extractConversationIdFromChannel,
   isUpstashRedisConfigured,
 } from "@/lib/realtime";
@@ -43,45 +44,67 @@ export async function authorizeRealtimeSubscription(
   }
 
   const conversationIds: string[] = [];
+  const campaignIds: string[] = [];
   for (const channel of channels) {
     const conversationId = extractConversationIdFromChannel(channel);
-    if (!conversationId || !UUID_REGEX.test(conversationId)) {
+    const campaignId = extractCampaignIdFromChannel(channel);
+    if (conversationId && UUID_REGEX.test(conversationId)) {
+      conversationIds.push(conversationId);
+    } else if (campaignId && UUID_REGEX.test(campaignId)) {
+      campaignIds.push(campaignId);
+    } else {
       return Response.json(
         { error: "Forbidden: Invalid realtime channel" },
         { status: 403 }
       );
     }
-    conversationIds.push(conversationId);
   }
 
-  const uniqueIds = Array.from(new Set(conversationIds));
+  const uniqueConversationIds = Array.from(new Set(conversationIds));
+  const uniqueCampaignIds = Array.from(new Set(campaignIds));
 
-  const findOwned =
-    deps.findOwnedConversationIds ||
-    (async (uid: string, ids: string[]) => {
-      const [ownedContacts, ownedGroups] = await Promise.all([
-        prisma.contact.findMany({
-          where: { userId: uid, id: { in: ids } },
-          select: { id: true },
-        }),
-        prisma.chatGroup.findMany({
-          where: { ownerId: uid, id: { in: ids } },
-          select: { id: true },
-        }),
-      ]);
-      return [
-        ...ownedContacts.map((c) => c.id),
-        ...ownedGroups.map((g) => g.id),
-      ];
+  if (uniqueConversationIds.length > 0) {
+    const findOwned =
+      deps.findOwnedConversationIds ||
+      (async (uid: string, ids: string[]) => {
+        const [ownedContacts, ownedGroups] = await Promise.all([
+          prisma.contact.findMany({
+            where: { userId: uid, id: { in: ids } },
+            select: { id: true },
+          }),
+          prisma.chatGroup.findMany({
+            where: { ownerId: uid, id: { in: ids } },
+            select: { id: true },
+          }),
+        ]);
+        return [
+          ...ownedContacts.map((c) => c.id),
+          ...ownedGroups.map((g) => g.id),
+        ];
+      });
+
+    const authorizedIds = new Set(await findOwned(userId, uniqueConversationIds));
+    const unauthorized = uniqueConversationIds.some((id) => !authorizedIds.has(id));
+    if (unauthorized) {
+      return Response.json(
+        { error: "Forbidden: Conversation access denied" },
+        { status: 403 }
+      );
+    }
+  }
+
+  if (uniqueCampaignIds.length > 0) {
+    const ownedCampaigns = await prisma.campaign.findMany({
+      where: { userId, id: { in: uniqueCampaignIds } },
+      select: { id: true },
     });
-
-  const authorizedIds = new Set(await findOwned(userId, uniqueIds));
-  const unauthorized = uniqueIds.some((id) => !authorizedIds.has(id));
-  if (unauthorized) {
-    return Response.json(
-      { error: "Forbidden: Conversation access denied" },
-      { status: 403 }
-    );
+    const authorizedCampaignIds = new Set(ownedCampaigns.map((c) => c.id));
+    if (uniqueCampaignIds.some((id) => !authorizedCampaignIds.has(id))) {
+      return Response.json(
+        { error: "Forbidden: Campaign access denied" },
+        { status: 403 }
+      );
+    }
   }
 
   if (!isConfigured()) {

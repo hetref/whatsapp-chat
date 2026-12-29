@@ -8,6 +8,10 @@ import {
   recordFlowSubmissionAndNotify,
 } from '@/lib/flows/flow-submission-webhook';
 import {
+  forwardCampaignInboundEvent,
+  forwardCampaignStatusEvent,
+} from '@/lib/campaigns/webhook-bridge';
+import {
   publishChatMessageEvent,
   publishChatReactionEvent,
   publishChatStatusEvent,
@@ -190,6 +194,15 @@ async function processStatusUpdate(statusItem: WebhookStatusItem) {
   });
 
   if (!existing) {
+    const firstErr = Array.isArray(statusItem.errors) ? statusItem.errors[0] : null;
+    void forwardCampaignStatusEvent({
+      messageId: String(messageId),
+      status: targetStatus,
+      timestamp: statusDate.toISOString(),
+      errorMessage: firstErr
+        ? firstErr.error_data?.details || firstErr.message || firstErr.title || `Error ${firstErr.code}`
+        : null,
+    });
     return;
   }
 
@@ -240,6 +253,13 @@ async function processStatusUpdate(statusItem: WebhookStatusItem) {
         timestamp: statusDate.toISOString(),
       });
     }
+
+    void forwardCampaignStatusEvent({
+      messageId: updated.id,
+      status: updated.status,
+      timestamp: statusDate.toISOString(),
+      errorMessage: updated.errorMessage ?? null,
+    });
   } catch (e) {
     console.error(`[Webhook Status /:token] Error updating ${messageId}:`, e);
   }
@@ -377,14 +397,32 @@ function processMessageContent(message: WhatsAppMessage) {
       break;
 
     case 'button':
-      content = message.button?.text || '[Button Response]';
+      content = message.button?.text || message.button?.payload || '[Button Response]';
+      mediaData = {
+        type: 'button',
+        text: message.button?.text || null,
+        payload: message.button?.payload || null,
+        context_id: message.context?.id ? String(message.context.id) : null,
+      };
       break;
 
     case 'interactive':
       if (message.interactive?.button_reply?.title) {
         content = message.interactive.button_reply.title;
+        mediaData = {
+          type: 'button_reply',
+          id: message.interactive.button_reply.id || null,
+          title: message.interactive.button_reply.title,
+          context_id: message.context?.id ? String(message.context.id) : null,
+        };
       } else if (message.interactive?.list_reply?.title) {
         content = message.interactive.list_reply.title;
+        mediaData = {
+          type: 'list_reply',
+          id: message.interactive.list_reply.id || null,
+          title: message.interactive.list_reply.title,
+          context_id: message.context?.id ? String(message.context.id) : null,
+        };
       } else if (message.interactive?.nfm_reply) {
         const flowReply = formatFlowReplyForChat(message.interactive.nfm_reply);
         content = flowReply.content;
@@ -773,6 +811,36 @@ export async function POST(
             }).catch((pushErr) => {
               console.warn('[Webhook POST /:token] Message push delivery warning:', pushErr);
             });
+
+            if (
+              message.type === 'button' ||
+              (message.type === 'interactive' && !message.interactive?.nfm_reply) ||
+              message.type === 'text'
+            ) {
+              const isButtonReply =
+                message.type === 'button' ||
+                Boolean(message.interactive?.button_reply || message.interactive?.list_reply);
+              void forwardCampaignInboundEvent({
+                userId: businessOwnerId,
+                contactId: existingContact.id,
+                contactName: existingContact.customName || existingContact.whatsappName || null,
+                messageId: message.id,
+                contextMessageId: message.context?.id ? String(message.context.id) : null,
+                messageType: isButtonReply ? 'button' : 'text',
+                buttonText:
+                  message.button?.text ||
+                  message.interactive?.button_reply?.title ||
+                  message.interactive?.list_reply?.title ||
+                  null,
+                buttonPayload: message.button?.payload || null,
+                buttonId:
+                  message.interactive?.button_reply?.id ||
+                  message.interactive?.list_reply?.id ||
+                  null,
+                text: message.type === 'text' ? message.text?.body || '' : null,
+                timestamp: messageTimestamp,
+              });
+            }
           } catch (messageError: unknown) {
             console.error('[Webhook POST /:token] Error storing message:', messageError);
           }

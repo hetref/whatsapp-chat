@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { sendFlowSubmissionEmails } from "@/lib/email";
+import {
+  forwardCampaignFlowSubmission,
+  parseCampaignRecipientIdFromToken,
+} from "@/lib/campaigns/webhook-bridge";
 
 interface NfmReplyPayload {
   name?: string;
@@ -83,9 +87,11 @@ export async function recordFlowSubmissionAndNotify(params: {
 
   const flowInclude = { owner: { select: { email: true, name: true } } } as const;
   const flowToken = typeof parsedData.flow_token === "string" ? parsedData.flow_token : null;
+  const cmpRecipientId = parseCampaignRecipientIdFromToken(flowToken);
+  const isCampaignFlowToken = Boolean(cmpRecipientId);
 
   let matchedFlow = null;
-  if (flowToken && flowToken !== "unused") {
+  if (flowToken && flowToken !== "unused" && !isCampaignFlowToken) {
     const tokenMatch = flowToken.match(/flow_(\d+)_/);
     const metaFlowId = tokenMatch ? tokenMatch[1] : flowToken;
     matchedFlow = await prisma.whatsAppFlow.findFirst({
@@ -114,6 +120,11 @@ export async function recordFlowSubmissionAndNotify(params: {
             where: { userId: businessOwnerId, metaFlowId: String(flowButtons[0].flow_id) },
             include: flowInclude,
           });
+        } else if (parsedMedia?.flowId) {
+          matchedFlow = await prisma.whatsAppFlow.findFirst({
+            where: { userId: businessOwnerId, metaFlowId: String(parsedMedia.flowId) },
+            include: flowInclude,
+          });
         }
       } catch {
         // ignore invalid mediaData JSON
@@ -121,7 +132,35 @@ export async function recordFlowSubmissionAndNotify(params: {
     }
   }
 
-  if (!matchedFlow) {
+  if (!matchedFlow && isCampaignFlowToken && cmpRecipientId) {
+    const cmpRecipient = await prisma.campaignRecipient.findFirst({
+      where: {
+        OR: [{ flowToken: flowToken || undefined }, { id: cmpRecipientId }],
+        campaign: { userId: businessOwnerId },
+      },
+      select: { matchedRuleId: true },
+    });
+    if (cmpRecipient?.matchedRuleId) {
+      const rule = await prisma.campaignRule.findUnique({
+        where: { id: cmpRecipient.matchedRuleId },
+        select: { actionConfig: true },
+      });
+      const cfg = rule?.actionConfig as Record<string, unknown> | null;
+      const metaId = cfg?.metaFlowId ? String(cfg.metaFlowId) : (cfg?.flowId ? String(cfg.flowId) : null);
+      if (metaId) {
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(metaId);
+        matchedFlow = await prisma.whatsAppFlow.findFirst({
+          where: {
+            userId: businessOwnerId,
+            OR: [{ metaFlowId: metaId }, ...(isUuid ? [{ id: metaId }] : [])],
+          },
+          include: flowInclude,
+        });
+      }
+    }
+  }
+
+  if (!matchedFlow && !isCampaignFlowToken) {
     matchedFlow = await prisma.whatsAppFlow.findFirst({
       where: { userId: businessOwnerId },
       orderBy: { updatedAt: "desc" },
@@ -165,12 +204,13 @@ export async function recordFlowSubmissionAndNotify(params: {
   }
 
   const submittedAt = new Date(messageTimestamp);
+  const submissionId = randomUUID();
   const insertedCount = await prisma.$executeRaw`
     INSERT INTO "whatsapp_flow_submissions" (
       "id", "flow_id", "user_id", "contact_id", "whatsapp_message_id",
       "context_message_id", "contact_phone", "contact_name", "response_data", "submitted_at"
     ) VALUES (
-      ${randomUUID()}::uuid, ${matchedFlow.id}::uuid, ${businessOwnerId}, ${contactId}::uuid,
+      ${submissionId}::uuid, ${matchedFlow.id}::uuid, ${businessOwnerId}, ${contactId}::uuid,
       ${String(messageId)}, ${contextId ? String(contextId) : null},
       ${cleanPhone}, ${contactName},
       ${JSON.stringify(parsedData)}::jsonb, ${submittedAt}
@@ -179,6 +219,18 @@ export async function recordFlowSubmissionAndNotify(params: {
   `;
 
   if (insertedCount > 0) {
+    void forwardCampaignFlowSubmission({
+      flowSubmissionId: submissionId,
+      userId: businessOwnerId,
+      contactId,
+      contactName,
+      messageId: String(messageId),
+      contextMessageId: contextId ? String(contextId) : null,
+      flowToken,
+      responseData: parsedData,
+      submittedAt: submittedAt.toISOString(),
+    });
+
     await sendFlowSubmissionEmails({
       flowName: matchedFlow.name,
       ownerEmail: matchedFlow.owner?.email,

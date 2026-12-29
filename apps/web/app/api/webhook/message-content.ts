@@ -23,14 +23,32 @@ export function processMessageContent(message: WhatsAppMessage): ProcessedConten
       break;
 
     case "button":
-      content = message.button?.text || "[Button Response]";
+      content = message.button?.text || message.button?.payload || "[Button Response]";
+      mediaData = {
+        type: "button",
+        text: message.button?.text || null,
+        payload: message.button?.payload || null,
+        context_id: message.context?.id ? String(message.context.id) : null,
+      };
       break;
 
     case "interactive":
       if (message.interactive?.button_reply?.title) {
         content = message.interactive.button_reply.title;
+        mediaData = {
+          type: "button_reply",
+          id: message.interactive.button_reply.id || null,
+          title: message.interactive.button_reply.title,
+          context_id: message.context?.id ? String(message.context.id) : null,
+        };
       } else if (message.interactive?.list_reply?.title) {
         content = message.interactive.list_reply.title;
+        mediaData = {
+          type: "list_reply",
+          id: message.interactive.list_reply.id || null,
+          title: message.interactive.list_reply.title,
+          context_id: message.context?.id ? String(message.context.id) : null,
+        };
       } else if (message.interactive?.nfm_reply) {
         const flowReply = formatFlowReplyForChat(message.interactive.nfm_reply);
         content = flowReply.content;

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { useRealtime } from "@upstash/realtime/client";
+import { useRealtimeEnabled } from "@/components/providers/realtime-provider";
 import {
   getConversationChannelName,
   type ChatRealtimeMessageEvent,
@@ -53,7 +54,8 @@ export function useConversationRealtime({
   onReaction,
   onReconnected,
 }: UseConversationRealtimeOptions): { status: RealtimeUiStatus } {
-  const isActive = Boolean(enabled && conversationId);
+  const realtimeEnabled = useRealtimeEnabled();
+  const isActive = Boolean(enabled && conversationId && realtimeEnabled);
   const channelName = conversationId
     ? getConversationChannelName(conversationId)
     : undefined;

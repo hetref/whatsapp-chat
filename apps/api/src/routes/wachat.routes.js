@@ -2711,6 +2711,7 @@ router.post('/send-flow', async (req, res, next) => {
             bodyText = 'Please complete the form below:',
             footerText,
             screen,
+            flowToken,
         } = req.body || {};
 
         if (!to && contactId) {
@@ -2739,7 +2740,7 @@ router.post('/send-flow', async (req, res, next) => {
 
         const actionParameters = {
             flow_message_version: '3',
-            flow_token: `flow_${flowId}_${Date.now()}`,
+            flow_token: flowToken ? String(flowToken) : `flow_${flowId}_${Date.now()}`,
             flow_id: String(flowId),
             flow_cta: String(flowCta || 'View Flow').slice(0, 20),
             flow_action: 'navigate',
@@ -2813,7 +2814,7 @@ router.post('/send-flow', async (req, res, next) => {
                 isSentByMe: true,
                 isRead: false,
                 status: 'SENT',
-                messageType: 'template',
+                messageType: 'flow',
                 mediaData: fullMediaData,
             },
         });

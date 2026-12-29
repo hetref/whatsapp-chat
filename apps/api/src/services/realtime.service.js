@@ -38,11 +38,23 @@ const chatReactionPayloadSchema = z.object({
     timestamp: z.string().min(1),
 });
 
+const campaignUpdatedPayloadSchema = z.object({
+    campaignId: z.string().min(1),
+    eventType: z.string().min(1),
+    recipientId: z.string().nullable().optional(),
+    outcome: z.string().nullable().optional(),
+    deliveryStatus: z.string().nullable().optional(),
+    timestamp: z.string().min(1),
+});
+
 const schema = {
     chat: {
         message: chatMessagePayloadSchema,
         status: chatStatusPayloadSchema,
         reaction: chatReactionPayloadSchema,
+    },
+    campaign: {
+        updated: campaignUpdatedPayloadSchema,
     },
 };
 
@@ -78,6 +90,10 @@ export function getRealtimeClient() {
 
 export function getConversationChannelName(conversationId) {
     return `conversation-${conversationId}`;
+}
+
+export function getCampaignChannelName(campaignId) {
+    return `campaign-${campaignId}`;
 }
 
 async function emitWithRetry(channelName, emitFn, retries = 1) {
@@ -181,6 +197,33 @@ export async function publishRealtimeReaction({
             messageId: String(messageId),
             conversationId: String(conversationId),
             reactions: Array.isArray(reactions) ? reactions : [],
+            timestamp: timestamp || new Date().toISOString(),
+        })
+    );
+}
+
+/**
+ * Publishes `campaign.updated` to `campaign-{campaignId}` for live funnel analytics.
+ */
+export async function publishRealtimeCampaignUpdate({
+    campaignId,
+    eventType = 'UPDATED',
+    recipientId = null,
+    outcome = null,
+    deliveryStatus = null,
+    timestamp,
+}) {
+    if (!campaignId) {
+        return false;
+    }
+    const channelName = getCampaignChannelName(campaignId);
+    return emitWithRetry(channelName, (channel) =>
+        channel.emit('campaign.updated', {
+            campaignId: String(campaignId),
+            eventType: String(eventType || 'UPDATED'),
+            recipientId: recipientId ? String(recipientId) : null,
+            outcome: outcome ? String(outcome) : null,
+            deliveryStatus: deliveryStatus ? String(deliveryStatus) : null,
             timestamp: timestamp || new Date().toISOString(),
         })
     );

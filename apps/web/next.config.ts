@@ -45,6 +45,14 @@ const nextConfig: NextConfig = {
           destination: `${apiBase}/api/groups/:path*`,
         },
         {
+          source: '/api/campaigns',
+          destination: `${apiBase}/api/campaigns`,
+        },
+        {
+          source: '/api/campaigns/:path*',
+          destination: `${apiBase}/api/campaigns/:path*`,
+        },
+        {
           source: '/api/templates',
           destination: `${apiBase}/api/templates`,
         },

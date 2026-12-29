@@ -2,10 +2,12 @@ import {
   FLOW_CATEGORIES,
   FLOW_COMPONENT_TYPES,
   FLOW_JSON_VERSION,
+  createId,
   isChoiceType,
   type FlowBuilderConfig,
   type FlowComponent,
   type FlowComponentType,
+  type FlowOption,
   type FlowScreen,
 } from "./flow-types";
 
@@ -293,4 +295,173 @@ function isIsoDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * Parses Meta Flow JSON (e.g. v7.3) back into an editable FlowBuilderConfig
+ * so users can paste or import raw JSON directly into the visual Flow Builder.
+ */
+export function parseFlowJsonToConfig(
+  rawJson: unknown,
+): { config: FlowBuilderConfig; errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  let parsed: unknown = rawJson;
+  if (typeof rawJson === "string") {
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch (err) {
+      return {
+        config: { screens: [] },
+        errors: [`Invalid JSON syntax: ${err instanceof Error ? err.message : "Could not parse JSON"}`],
+        warnings: [],
+      };
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      config: { screens: [] },
+      errors: ['Flow JSON must be a JSON object with a "screens" array.'],
+      warnings: [],
+    };
+  }
+
+  const root = parsed as JsonRecord;
+  if (!Array.isArray(root.screens) || root.screens.length === 0) {
+    return {
+      config: { screens: [] },
+      errors: ['Flow JSON must contain a non-empty "screens" array.'],
+      warnings: [],
+    };
+  }
+
+  const validTypes = new Set<string>(FLOW_COMPONENT_TYPES);
+  const validInputTypes = new Set(["text", "email", "number", "phone"]);
+  const screens: FlowScreen[] = [];
+
+  for (let sIdx = 0; sIdx < root.screens.length; sIdx += 1) {
+    const rawScreen = root.screens[sIdx];
+    if (!rawScreen || typeof rawScreen !== "object" || Array.isArray(rawScreen)) {
+      errors.push(`Screen #${sIdx + 1} must be an object.`);
+      continue;
+    }
+    const scr = rawScreen as JsonRecord;
+    const screenId = typeof scr.id === "string" ? scr.id.trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_") : "";
+    const screenTitle = typeof scr.title === "string" ? scr.title.trim() : screenId;
+    if (!screenId) {
+      errors.push(`Screen #${sIdx + 1} is missing an "id".`);
+      continue;
+    }
+
+    const layout = scr.layout && typeof scr.layout === "object" ? (scr.layout as JsonRecord) : null;
+    const layoutChildren = Array.isArray(layout?.children) ? layout.children : [];
+
+    const rawItems: unknown[] = [];
+    for (const child of layoutChildren) {
+      if (child && typeof child === "object" && (child as JsonRecord).type === "Form") {
+        const formChildren = (child as JsonRecord).children;
+        if (Array.isArray(formChildren)) {
+          rawItems.push(...formChildren);
+        }
+      } else {
+        rawItems.push(child);
+      }
+    }
+
+    const components: FlowComponent[] = [];
+    let nextScreenId: string | null = null;
+    let footerCompletes = false;
+
+    for (const rawItem of rawItems) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+      const item = rawItem as JsonRecord;
+      const type = String(item.type || "");
+
+      if (type === "Footer") {
+        const action = item["on-click-action"] && typeof item["on-click-action"] === "object"
+          ? (item["on-click-action"] as JsonRecord)
+          : null;
+        if (action?.name === "complete") {
+          footerCompletes = true;
+        } else if (action?.name === "navigate") {
+          const next = action.next && typeof action.next === "object" ? (action.next as JsonRecord) : null;
+          if (typeof next?.name === "string" && next.name.trim()) {
+            nextScreenId = next.name.trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+          }
+        }
+        continue;
+      }
+
+      if (!validTypes.has(type)) {
+        warnings.push(`${screenTitle}: skipped unsupported component type "${type}".`);
+        continue;
+      }
+
+      const compType = type as FlowComponentType;
+      const text = typeof item.text === "string" ? item.text : "";
+      const label = typeof item.label === "string" ? item.label : (text || compType);
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      const rawInputType = String(item["input-type"] || "text").toLowerCase();
+      const inputType = (validInputTypes.has(rawInputType) ? rawInputType : "text") as FlowComponent["inputType"];
+
+      const options: FlowOption[] = Array.isArray(item["data-source"])
+        ? item["data-source"]
+            .filter((opt): opt is JsonRecord => Boolean(opt) && typeof opt === "object")
+            .map((opt, idx) => {
+              const rawId = typeof opt.id === "string" && opt.id.trim() ? opt.id.trim() : `OPTION_${idx + 1}`;
+              const normalizedId = rawId
+                .toUpperCase()
+                .replace(/[^A-Z0-9_]+/g, "_")
+                .replace(/^_+|_+$/g, "")
+                .slice(0, 30) || `OPTION_${idx + 1}`;
+              return {
+                id: normalizedId,
+                title: typeof opt.title === "string" && opt.title.trim() ? opt.title.trim() : `Option ${idx + 1}`,
+              };
+            })
+        : [];
+
+      const maxCharsRaw = compType === "TextArea"
+        ? Number(item["max-length"] ?? item["max-chars"] ?? 600)
+        : Number(item["max-chars"] ?? 80);
+
+      components.push({
+        id: createId(),
+        type: compType,
+        name,
+        label,
+        text: compType === "TextHeading" || compType === "TextBody" ? text : label,
+        placeholder: "",
+        helperText: typeof item["helper-text"] === "string" ? item["helper-text"] : "",
+        required: Boolean(item.required),
+        inputType,
+        minChars: Number.isFinite(Number(item["min-chars"])) ? Number(item["min-chars"]) : 0,
+        maxChars: Number.isFinite(maxCharsRaw) && maxCharsRaw > 0
+          ? Math.floor(maxCharsRaw)
+          : (compType === "TextArea" ? 600 : 80),
+        minDate: typeof item["min-date"] === "string" ? item["min-date"] : "",
+        maxDate: typeof item["max-date"] === "string" ? item["max-date"] : "",
+        minSelections: Number.isFinite(Number(item["min-selected-items"])) ? Number(item["min-selected-items"]) : 0,
+        maxSelections: Number.isFinite(Number(item["max-selected-items"])) ? Number(item["max-selected-items"]) : 0,
+        options: isChoiceType(compType) ? options : [],
+      });
+    }
+
+    const isTerminal = Boolean(scr.terminal) || footerCompletes || !nextScreenId;
+    screens.push({
+      id: screenId,
+      title: screenTitle,
+      components,
+      nextScreenId: isTerminal ? null : nextScreenId,
+      terminal: isTerminal,
+    });
+  }
+
+  return {
+    config: { screens },
+    errors,
+    warnings,
+  };
 }

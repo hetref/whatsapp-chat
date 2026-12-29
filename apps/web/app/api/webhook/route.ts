@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { checkSubscriptionActive } from "@/lib/plan-limits";
 import { getOrCreateUser } from "@/lib/user-sync";
 import { recordFlowSubmissionAndNotify } from "@/lib/flows/flow-submission-webhook";
+import { forwardCampaignInboundEvent } from "@/lib/campaigns/webhook-bridge";
 import { publishChatMessageEvent, publishChatReactionEvent } from "@/lib/realtime";
 import {
   notifyNewIncomingMessage,
@@ -362,6 +363,36 @@ export async function POST(request: NextRequest) {
               conversationId: savedMessage.contactId || existingContact.id,
               messageId: savedMessage.id,
             }).catch((err) => console.warn("[Webhook POST] Message push warning:", err));
+
+            if (
+              message.type === "button" ||
+              (message.type === "interactive" && !message.interactive?.nfm_reply) ||
+              message.type === "text"
+            ) {
+              const isButtonReply =
+                message.type === "button" ||
+                Boolean(message.interactive?.button_reply || message.interactive?.list_reply);
+              void forwardCampaignInboundEvent({
+                userId: businessOwnerId,
+                contactId: existingContact.id,
+                contactName: existingContact.customName || existingContact.whatsappName || null,
+                messageId: message.id,
+                contextMessageId: message.context?.id ? String(message.context.id) : null,
+                messageType: isButtonReply ? "button" : "text",
+                buttonText:
+                  message.button?.text ||
+                  message.interactive?.button_reply?.title ||
+                  message.interactive?.list_reply?.title ||
+                  null,
+                buttonPayload: message.button?.payload || null,
+                buttonId:
+                  message.interactive?.button_reply?.id ||
+                  message.interactive?.list_reply?.id ||
+                  null,
+                text: message.type === "text" ? message.text?.body || "" : null,
+                timestamp: messageTimestamp,
+              });
+            }
           } catch (messageError) {
             console.error("[Webhook POST] Error storing message:", messageError);
           }

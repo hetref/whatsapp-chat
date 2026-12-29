@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowDown,
@@ -15,8 +15,10 @@ import {
   FileJson2,
   LoaderCircle,
   Plus,
+  RotateCcw,
   Save,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -25,7 +27,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Toaster, toast } from "@/components/ui/toast";
 import FlowPreview from "@/components/flows/flow-preview";
-import { generateFlowJson, validateFlowConfig } from "@/lib/flows/flow-json";
+import { generateFlowJson, parseFlowJsonToConfig, validateFlowConfig } from "@/lib/flows/flow-json";
 import {
   createFlowComponent,
   createId,
@@ -88,12 +90,22 @@ export default function FlowBuilder({ flowId }: { flowId: string }) {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [jsonDraft, setJsonDraft] = useState("");
+  const [jsonDirty, setJsonDirty] = useState(false);
+  const [jsonErrors, setJsonErrors] = useState<string[]>([]);
+  const jsonFileInputRef = useRef<HTMLInputElement>(null);
 
   const isPublishedToMeta = Boolean(flow?.metaFlowId && status === "PUBLISHED");
   const currentScreen = config.screens.find((screen) => screen.id === screenId) ?? config.screens[0];
   const selectedComponent = currentScreen?.components.find((component) => component.id === selectedComponentId);
   const validationErrors = useMemo(() => validateFlowConfig(config, category), [config, category]);
   const flowJson = useMemo(() => generateFlowJson(config), [config]);
+
+  useEffect(() => {
+    if (!jsonDirty) {
+      setJsonDraft(JSON.stringify(flowJson, null, 2));
+    }
+  }, [flowJson, jsonDirty]);
 
   const loadFlow = useCallback(async () => {
     setLoading(true);
@@ -348,6 +360,64 @@ export default function FlowBuilder({ flowId }: { flowId: string }) {
     URL.revokeObjectURL(url);
   }
 
+  function applyJsonDraft(raw?: string) {
+    const source = raw ?? jsonDraft;
+    const { config: nextConfig, errors, warnings } = parseFlowJsonToConfig(source);
+    if (errors.length > 0) {
+      setJsonErrors(errors);
+      toast(errors[0], "error");
+      return;
+    }
+
+    const configValidation = validateFlowConfig(nextConfig, category);
+    setJsonErrors(configValidation);
+    setConfig(nextConfig);
+    setScreenId(nextConfig.screens[0]?.id ?? "");
+    setSelectedComponentId("");
+    setDirty(true);
+    setJsonDirty(false);
+    setJsonDraft(JSON.stringify(generateFlowJson(nextConfig), null, 2));
+
+    if (warnings.length > 0) {
+      toast(`Applied JSON with ${warnings.length} warning(s): ${warnings[0]}`, "warning");
+    } else if (configValidation.length > 0) {
+      toast("JSON applied! Fix highlighted validation items before publishing.", "warning");
+    } else {
+      toast(`Applied JSON (${nextConfig.screens.length} screen${nextConfig.screens.length === 1 ? "" : "s"}). Ready to preview & save!`, "success");
+    }
+  }
+
+  function formatJsonDraft() {
+    try {
+      const parsed = JSON.parse(jsonDraft);
+      setJsonDraft(JSON.stringify(parsed, null, 2));
+      setJsonErrors([]);
+    } catch (err) {
+      setJsonErrors([`Invalid JSON syntax: ${err instanceof Error ? err.message : "Could not parse JSON"}`]);
+    }
+  }
+
+  function resetJsonDraft() {
+    setJsonDraft(JSON.stringify(flowJson, null, 2));
+    setJsonDirty(false);
+    setJsonErrors([]);
+  }
+
+  function handleImportJsonFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const text = String(e.target?.result || "");
+      setActiveTab("json");
+      setJsonDraft(text);
+      setJsonDirty(true);
+      applyJsonDraft(text);
+    };
+    reader.readAsText(file);
+    event.target.value = "";
+  }
+
   if (loading) {
     return <div className="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-muted-foreground"><LoaderCircle className="size-5 animate-spin" />Loading Flow…</div>;
   }
@@ -458,7 +528,21 @@ export default function FlowBuilder({ flowId }: { flowId: string }) {
               <TabButton active={activeTab === "preview"} onClick={() => setActiveTab("preview")} icon={<Eye className="size-4" />}>Preview</TabButton>
               <TabButton active={activeTab === "json"} onClick={() => setActiveTab("json")} icon={<FileJson2 className="size-4" />}>JSON</TabButton>
             </div>
-            <div className="flex gap-1">
+            <div className="flex flex-wrap gap-1">
+              {!isPublishedToMeta && (
+                <>
+                  <input
+                    ref={jsonFileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleImportJsonFile}
+                    className="hidden"
+                  />
+                  <Button size="sm" variant="outline" onClick={() => jsonFileInputRef.current?.click()}>
+                    <Upload className="mr-1.5 size-3.5" />Import JSON
+                  </Button>
+                </>
+              )}
               <Button size="sm" variant="outline" onClick={() => void copyJson()}><Copy className="mr-1.5 size-3.5" />Copy JSON</Button>
               <Button size="sm" variant="outline" onClick={exportJson}><Download className="mr-1.5 size-3.5" />Export</Button>
             </div>
@@ -529,13 +613,60 @@ export default function FlowBuilder({ flowId }: { flowId: string }) {
 
           {activeTab === "json" && (
             <div className="space-y-3 p-4">
-              {validationErrors.length > 0 && (
-                <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-                  <p className="text-sm font-medium text-amber-800 dark:text-amber-300">Fix these items before saving or publishing:</p>
-                  <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-muted-foreground">{validationErrors.map((error) => <li key={error}>{error}</li>)}</ul>
+              {!isPublishedToMeta && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 p-2.5">
+                  <p className="text-xs text-muted-foreground">
+                    Paste or edit Meta Flow JSON (v7.3) below, then click <strong>Apply JSON</strong> to update the Editor &amp; Preview.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button size="sm" variant="outline" onClick={formatJsonDraft}>
+                      Format
+                    </Button>
+                    {jsonDirty && (
+                      <Button size="sm" variant="outline" onClick={resetJsonDraft}>
+                        <RotateCcw className="mr-1.5 size-3.5" />Reset
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      onClick={() => applyJsonDraft()}
+                      className="bg-[#2D583F] text-white hover:bg-[#234631]"
+                    >
+                      <Check className="mr-1.5 size-3.5" />Apply JSON
+                    </Button>
+                  </div>
                 </div>
               )}
-              <pre className="max-h-[620px] overflow-auto rounded-lg bg-stone-950 p-4 text-xs leading-5 text-stone-100"><code>{JSON.stringify(flowJson, null, 2)}</code></pre>
+
+              {(jsonErrors.length > 0 || validationErrors.length > 0) && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                  <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
+                    {jsonErrors.length > 0 ? "JSON issues:" : "Fix these items before saving or publishing:"}
+                  </p>
+                  <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-muted-foreground">
+                    {(jsonErrors.length > 0 ? jsonErrors : validationErrors).map((error) => (
+                      <li key={error}>{error}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {isPublishedToMeta ? (
+                <pre className="max-h-[620px] overflow-auto rounded-lg bg-stone-950 p-4 text-xs leading-5 text-stone-100">
+                  <code>{JSON.stringify(flowJson, null, 2)}</code>
+                </pre>
+              ) : (
+                <Textarea
+                  value={jsonDraft}
+                  onChange={(event) => {
+                    setJsonDraft(event.target.value);
+                    setJsonDirty(true);
+                  }}
+                  spellCheck={false}
+                  aria-label="WhatsApp Flow JSON editor"
+                  className="min-h-[540px] max-h-[640px] resize-y rounded-lg bg-stone-950 p-4 font-mono text-xs leading-5 text-stone-100 focus-visible:ring-[#5F7C65]"
+                />
+              )}
             </div>
           )}
         </section>

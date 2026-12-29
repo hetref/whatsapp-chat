@@ -4,15 +4,24 @@ import { prisma } from '@/lib/prisma';
 
 export const runtime = 'nodejs';
 
+const PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+const profileCache = new Map<string, { data: unknown; expiresAt: number }>();
+
 /**
  * GET /api/whatsapp/business-profile
  * Fetches the live WhatsApp Business Profile from Meta Graph API for the connected user.
+ * Cached for 5 minutes per user to prevent Meta (#80008) rate limits.
  */
 export async function GET() {
   try {
     const { userId } = await auth();
     if (!userId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const cached = profileCache.get(userId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return NextResponse.json(cached.data);
     }
 
     const [settings, user] = await Promise.all([
@@ -56,10 +65,10 @@ export async function GET() {
 
     const apiVersion = settings.apiVersion || 'v23.0';
 
-    // 1. Fetch phone number details (display name, phone number, verification status, quality rating, and review status)
+    // 1. Fetch phone number details (omit unsupported `decision_reasons` to avoid failed double calls & Meta #80008 rate limits)
     let phoneData: any = {};
     try {
-      const phoneUrl = `https://graph.facebook.com/${apiVersion}/${settings.phoneNumberId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,name_status,new_display_name,new_name_status,decision_reasons,is_official_business_account,account_mode`;
+      const phoneUrl = `https://graph.facebook.com/${apiVersion}/${settings.phoneNumberId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,name_status,new_display_name,new_name_status,is_official_business_account,account_mode`;
       const phoneRes = await fetch(phoneUrl, {
         headers: {
           Authorization: `Bearer ${settings.accessToken}`,
@@ -68,19 +77,8 @@ export async function GET() {
       if (phoneRes.ok) {
         phoneData = await phoneRes.json();
       } else {
-        // Fallback without decision_reasons in case older Meta Graph API versions return field errors
-        const fallbackUrl = `https://graph.facebook.com/${apiVersion}/${settings.phoneNumberId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,name_status,new_display_name,new_name_status,is_official_business_account,account_mode`;
-        const fallbackRes = await fetch(fallbackUrl, {
-          headers: {
-            Authorization: `Bearer ${settings.accessToken}`,
-          },
-        });
-        if (fallbackRes.ok) {
-          phoneData = await fallbackRes.json();
-        } else {
-          const errJson = await phoneRes.json().catch(() => ({}));
-          console.warn('[WhatsApp Business Profile GET] Error querying phone details:', errJson);
-        }
+        const errJson = await phoneRes.json().catch(() => ({}));
+        console.warn('[WhatsApp Business Profile GET] Error querying phone details:', errJson);
       }
     } catch (e) {
       console.warn('[WhatsApp Business Profile GET] Exception querying phone details:', e);
@@ -190,7 +188,7 @@ export async function GET() {
       phoneData.new_display_name ||
       (phoneData.name_status === 'PENDING_REVIEW' ? phoneData.verified_name : null);
 
-    return NextResponse.json({
+    const payload = {
       success: true,
       connected: true,
       data: {
@@ -229,7 +227,10 @@ export async function GET() {
             }
           : null,
       },
-    });
+    };
+    // Build & cache successful profile response to avoid repeated Meta Graph calls
+    profileCache.set(userId, { data: payload, expiresAt: Date.now() + PROFILE_CACHE_TTL_MS });
+    return NextResponse.json(payload);
   } catch (error: unknown) {
     console.error('[WhatsApp Business Profile GET] Error:', error);
     return NextResponse.json(
@@ -415,6 +416,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    profileCache.delete(userId);
     return NextResponse.json({
       success: true,
       message: hasPendingReview
