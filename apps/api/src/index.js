@@ -107,16 +107,22 @@ app.get('/db/health', async (_req, res) => {
 app.use(notFoundHandler);
 app.use(errorHandler);
 
-app.listen(port, async () => {
-    console.log(`API running on http://localhost:${port}`);
-    // Auto-start background ngrok tunnel if in development & sync endpoint on Meta
-    if (process.env.NODE_ENV !== 'production') {
-        await ensureFlowTunnel(process.env.NGROK_DOMAIN, port).catch(() => {});
-    }
-    syncFlowEndpointsOnMeta().catch(() => {});
-    startCampaignDispatcher();
-});
+const isVercel = Boolean(process.env.VERCEL);
 
-process.on('SIGTERM', () => stopCampaignDispatcher());
-process.on('SIGINT', () => stopCampaignDispatcher());
+if (!isVercel) {
+    app.listen(port, async () => {
+        console.log(`API running on http://localhost:${port}`);
+        // Only auto-start dev tunnel / endpoint sync when explicitly enabled in non-production
+        if (process.env.NODE_ENV !== 'production' && process.env.AUTO_FLOW_TUNNEL === 'true') {
+            await ensureFlowTunnel(process.env.NGROK_DOMAIN, port).catch(() => {});
+            syncFlowEndpointsOnMeta().catch(() => {});
+        }
+        startCampaignDispatcher();
+    });
+
+    process.on('SIGTERM', () => stopCampaignDispatcher());
+    process.on('SIGINT', () => stopCampaignDispatcher());
+}
+
+export default app;
 

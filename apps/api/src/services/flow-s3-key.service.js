@@ -369,10 +369,18 @@ export async function getMetaPublicKeyStatus({
  * Automatically syncs the public endpoint URL to all user's flows on Meta Graph API.
  */
 export async function syncFlowEndpointsOnMeta(endpointUrl = null) {
+    // Safety guard: never silently overwrite the Meta App webhook URL in production or serverless
+    if (process.env.VERCEL || (process.env.NODE_ENV === 'production' && process.env.SYNC_FLOW_ENDPOINTS !== 'true')) {
+        console.log('[FlowS3Key] Skipping automatic Meta webhook/endpoint sync in production/serverless.');
+        return { skipped: true };
+    }
     const targetUrl =
         clean(endpointUrl) ||
         clean(process.env.FLOW_ENDPOINT_URL) ||
-        'https://exponent-leotard-oat.ngrok-free.dev/api/flow-endpoint';
+        (process.env.NGROK_DOMAIN ? `https://${process.env.NGROK_DOMAIN}/api/flow-endpoint` : null);
+    if (!targetUrl) {
+        return { skipped: true, reason: 'missing_endpoint_url' };
+    }
 
     try {
         const { prisma } = await import('@repo/db');

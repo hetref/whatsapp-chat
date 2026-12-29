@@ -373,7 +373,11 @@ router.post('/', async (req, res, next) => {
         }
 
         if (initialStatus === 'SENDING') {
-            triggerCampaignDispatch(campaign.id);
+            if (process.env.VERCEL) {
+                await processCampaignQueue(campaign.id);
+            } else {
+                triggerCampaignDispatch(campaign.id);
+            }
         }
 
         const statsMap = await getCampaignSummaryStats([campaign.id]);
@@ -615,7 +619,11 @@ router.post('/:id/launch', async (req, res, next) => {
             timestamp: now.toISOString(),
         }).catch(() => {});
 
-        triggerCampaignDispatch(id);
+        if (process.env.VERCEL) {
+            await processCampaignQueue(id);
+        } else {
+            triggerCampaignDispatch(id);
+        }
         res.json({ success: true, data: updated, pendingCount });
     } catch (error) {
         next(error);
@@ -679,7 +687,11 @@ router.post('/:id/retry-failed', async (req, res, next) => {
             data: { status: 'SENDING', pausedAt: null, completedAt: null },
         });
 
-        void processCampaignQueue(id);
+        if (process.env.VERCEL) {
+            await processCampaignQueue(id);
+        } else {
+            void processCampaignQueue(id);
+        }
         res.json({ success: true, requeued: reset.count });
     } catch (error) {
         next(error);
