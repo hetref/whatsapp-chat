@@ -5,7 +5,7 @@
 
 import { prisma } from "@/lib/prisma";
 import { publishChatStatusEvent } from "@/lib/realtime";
-import { forwardCampaignStatusEvent } from "@/lib/campaigns/webhook-bridge";
+
 
 const STATUS_RANK: Record<string, number> = {
   PENDING: 1,
@@ -33,15 +33,6 @@ export async function processStatusUpdate(statusItem: any): Promise<void> {
   });
 
   if (!existing) {
-    const firstErr = Array.isArray(statusItem.errors) ? statusItem.errors[0] : null;
-    void forwardCampaignStatusEvent({
-      messageId: String(messageId),
-      status: targetStatus,
-      timestamp: statusDate.toISOString(),
-      errorMessage: firstErr
-        ? firstErr.error_data?.details || firstErr.message || firstErr.title || `Error ${firstErr.code}`
-        : null,
-    });
     return;
   }
 
@@ -92,12 +83,7 @@ export async function processStatusUpdate(statusItem: any): Promise<void> {
       });
     }
 
-    void forwardCampaignStatusEvent({
-      messageId: updated.id,
-      status: updated.status,
-      timestamp: statusDate.toISOString(),
-      errorMessage: updated.errorMessage ?? null,
-    });
+
   } catch (e) {
     console.error(`[Webhook Status] Error updating ${messageId}:`, e);
   }

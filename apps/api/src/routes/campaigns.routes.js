@@ -1,58 +1,33 @@
 import { Router } from 'express';
 import { prisma } from '@repo/db';
+import { cleanPhoneNumber, extractTemplateVariables } from '../services/whatsapp-sender.service.js';
+import { randomUUID } from 'node:crypto';
+import { normalizeButton, prepareAudience, placement } from '@repo/db/campaign';
+import { resolveBetterAuthSession } from '../middleware/better-auth.js';
+import { suppressPhone } from '../services/campaign-engine.service.js';
+import { liveEnabled, inspectHealth, retryable } from '../services/campaign-dispatcher.service.js';
 import {
-    cleanPhoneNumber,
-    extractTemplateVariables,
-} from '../services/whatsapp-sender.service.js';
-import {
-    handleCampaignFlowSubmission,
-    handleCampaignInboundEvent,
-    handleCampaignStatusEvent,
-} from '../services/campaign-engine.service.js';
-import {
-    processCampaignQueue,
-    triggerCampaignDispatch,
-} from '../services/campaign-dispatcher.service.js';
-import {
-    exportCampaignCsv,
     getCampaignAnalytics,
     getCampaignSummaryStats,
+    exportCampaignCsv,
 } from '../services/campaign-analytics.service.js';
 import { publishRealtimeCampaignUpdate } from '../services/realtime.service.js';
 
 const router = Router();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function getUserId(req, res) {
-    const userId = req.headers['x-user-id'] || req.query.userId || req.body?.userId;
-    if (!userId || typeof userId !== 'string') {
-        res.status(401).json({ error: 'Unauthorized: missing user identity' });
-        return null;
+router.use(async (req, res, next) => {
+    try {
+        const session = req.betterAuthSession || (await resolveBetterAuthSession(req));
+        if (!session) return res.sendStatus(401);
+        req.campaignOwner = session.userId;
+        next();
+    } catch (err) {
+        next(err);
     }
-    return userId;
-}
-
-function isLoopbackRequest(req) {
-    const ip = String(req.ip || req.socket?.remoteAddress || '');
-    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-}
-
-function authorizeInternalEvent(req, res) {
-    const secret = process.env.CAMPAIGN_INTERNAL_SECRET || process.env.CRON_SECRET || '';
-    const provided = req.headers['x-internal-secret'];
-    if (secret) {
-        if (provided !== secret) {
-            res.status(403).json({ error: 'Forbidden' });
-            return false;
-        }
-        return true;
-    }
-    // Allow internal localhost calls in dev when no explicit secret is configured
-    if (isLoopbackRequest(req) || process.env.NODE_ENV !== 'production') {
-        return true;
-    }
-    res.status(403).json({ error: 'Forbidden: CAMPAIGN_INTERNAL_SECRET not configured' });
-    return false;
+});
+function getUserId(req) {
+    return req.campaignOwner;
 }
 
 function resolveRecipientVariables(row, templateData, variableMapping) {
@@ -84,7 +59,8 @@ function resolveRecipientVariables(row, templateData, variableMapping) {
     const resolveSection = (sectionName, text) => {
         const nums = extractTemplateVariables(text);
         const sectionMap = map[sectionName] && typeof map[sectionName] === 'object' ? map[sectionName] : {};
-        const sectionFallback = fallbacks[sectionName] && typeof fallbacks[sectionName] === 'object' ? fallbacks[sectionName] : {};
+        const sectionFallback =
+            fallbacks[sectionName] && typeof fallbacks[sectionName] === 'object' ? fallbacks[sectionName] : {};
         const out = {};
 
         for (const n of nums) {
@@ -113,7 +89,14 @@ function normalizeRulesInput(rules) {
     if (!Array.isArray(rules)) return [];
     const validTriggers = new Set(['BUTTON_CLICK', 'KEYWORD', 'ANY_REPLY']);
     const validActions = new Set(['SEND_FLOW', 'SEND_TEXT', 'SEND_TEMPLATE', 'NO_ACTION']);
-    const validOutcomes = new Set(['NO_REPLY', 'REPLIED_OTHER', 'NOT_INTERESTED', 'INTERESTED', 'FLOW_SENT', 'FORM_SUBMITTED']);
+    const validOutcomes = new Set([
+        'NO_REPLY',
+        'REPLIED_OTHER',
+        'NOT_INTERESTED',
+        'INTERESTED',
+        'FLOW_SENT',
+        'FORM_SUBMITTED',
+    ]);
 
     return rules
         .filter((r) => r && typeof r === 'object')
@@ -131,7 +114,8 @@ function normalizeRulesInput(rules) {
                 priority: Number.isInteger(r.priority) ? r.priority : idx,
                 name: r.name ? String(r.name).trim().slice(0, 120) : null,
                 triggerType,
-                triggerValue: r.triggerValue !== undefined && r.triggerValue !== null ? String(r.triggerValue).trim() : null,
+                triggerValue:
+                    r.triggerValue !== undefined && r.triggerValue !== null ? String(r.triggerValue).trim() : null,
                 outcomeLabel,
                 actionType,
                 actionConfig: r.actionConfig && typeof r.actionConfig === 'object' ? r.actionConfig : {},
@@ -158,17 +142,14 @@ function normalizeRecipientsInput(recipients, templateSnapshot, variableMapping)
         }
         seen.add(phoneNumber);
 
-        const customFields = raw?.customFields && typeof raw.customFields === 'object'
-            ? raw.customFields
-            : {};
-        const contactName = (
+        const customFields = raw?.customFields && typeof raw.customFields === 'object' ? raw.customFields : {};
+        const contactName =
             raw?.contactName ||
             raw?.name ||
             customFields.parent_name ||
             customFields.student_name ||
             customFields.name ||
-            null
-        );
+            null;
         const variables = resolveRecipientVariables(
             {
                 phoneNumber,
@@ -177,11 +158,18 @@ function normalizeRecipientsInput(recipients, templateSnapshot, variableMapping)
                 variables: raw?.variables,
             },
             templateSnapshot,
-            variableMapping
+            variableMapping,
         );
 
         valid.push({
             phoneNumber,
+            links: raw.links,
+            shared: raw.shared,
+            excluded: raw.excluded,
+            evidence: String(raw.evidence || '')
+                .trim()
+                .slice(0, 300),
+            confirmed: raw.confirmed === true,
             contactName: contactName ? String(contactName).trim().slice(0, 160) : null,
             variables,
             customFields,
@@ -191,35 +179,37 @@ function normalizeRecipientsInput(recipients, templateSnapshot, variableMapping)
     return { valid, invalid };
 }
 
-/**
- * Internal bridge endpoint called by Next.js webhook routes so all 3 webhook URLs
- * feed into the single canonical Campaign Engine.
- */
-router.post('/internal/event', async (req, res) => {
-    if (!authorizeInternalEvent(req, res)) return;
-    try {
-        const { type, payload } = req.body || {};
-        if (!type || !payload || typeof payload !== 'object') {
-            return res.status(400).json({ error: 'Missing type or payload' });
-        }
-
-        let result = null;
-        if (type === 'status') {
-            result = await handleCampaignStatusEvent(payload);
-        } else if (type === 'inbound') {
-            result = await handleCampaignInboundEvent(payload);
-        } else if (type === 'flow_submission') {
-            result = await handleCampaignFlowSubmission(payload);
-        } else {
-            return res.status(400).json({ error: `Unknown campaign event type: ${type}` });
-        }
-
-        return res.json({ success: true, result });
-    } catch (error) {
-        console.error('[Campaign Internal Event] Error:', error);
-        return res.status(500).json({ error: error?.message || 'Internal error' });
+async function validateFlow(userId, rules, strict, template) {
+    if (!strict) return null;
+    const active = rules.filter((r) => r.isActive);
+    const buttons = template.components?.find((c) => c.type === 'BUTTONS')?.buttons || [];
+    for (const label of ['interested', 'not interested']) {
+        if (!buttons.some((b) => b.type === 'QUICK_REPLY' && normalizeButton(b.text) === label))
+            return 'Choose a template with Interested and Not Interested quick replies.';
     }
-});
+    const positive = active.find(
+        (r) =>
+            r.triggerType === 'BUTTON_CLICK' &&
+            normalizeButton(r.triggerValue) === 'interested' &&
+            r.outcomeLabel === 'INTERESTED' &&
+            r.actionType === 'SEND_FLOW',
+    );
+    const negative = active.find(
+        (r) =>
+            r.triggerType === 'BUTTON_CLICK' &&
+            normalizeButton(r.triggerValue) === 'not interested' &&
+            r.outcomeLabel === 'NOT_INTERESTED' &&
+            r.actionType === 'NO_ACTION',
+    );
+    if (active.length !== 2 || !positive || !negative || !UUID_RE.test(positive.actionConfig?.flowId))
+        return 'Select a published Flow for Interested. Not Interested must be tracking only.';
+    const flow = await prisma.whatsAppFlow.findFirst({
+        where: { id: positive.actionConfig.flowId, userId, status: 'PUBLISHED', metaFlowId: { not: null } },
+    });
+    if (!flow) return 'Choose a published Flow belonging to this account.';
+    positive.actionConfig = { ...positive.actionConfig, metaFlowId: flow.metaFlowId, flowName: flow.name };
+    return null;
+}
 
 // GET /api/campaigns — List user's campaigns with summary funnel stats
 router.get('/', async (req, res, next) => {
@@ -262,6 +252,18 @@ router.get('/', async (req, res, next) => {
 });
 
 // POST /api/campaigns — Create a campaign (DRAFT or launch immediately)
+router.post('/preflight', async (req, res, next) => {
+    try {
+        if (!Array.isArray(req.body?.phones)) return res.sendStatus(400);
+        const rows = await prisma.campaignSuppression.findMany({
+            where: { userId: req.campaignOwner, phone: { in: req.body.phones } },
+            select: { phone: true },
+        });
+        res.json({ blocked: rows.map((r) => r.phone), live: liveEnabled() });
+    } catch (e) {
+        next(e);
+    }
+});
 router.post('/', async (req, res, next) => {
     try {
         const userId = getUserId(req, res);
@@ -277,14 +279,14 @@ router.post('/', async (req, res, next) => {
             variableMapping = {},
             mediaUrl = null,
             mediaId = null,
-            batchSize = 10,
-            batchDelaySec = 3,
-            perMessageDelayMs = 350,
+            batchSize = 5,
+            batchDelaySec = 60,
+            perMessageDelayMs = 2000,
             followUpDelayHours = 24,
             webhookUrl = null,
             webhookSecret = null,
-            pushAlertsEnabled = true,
-            emailAlertsEnabled = true,
+            pushAlertsEnabled = false,
+            emailAlertsEnabled = false,
             scheduledAt = null,
             launchNow = false,
             rules = [],
@@ -303,16 +305,27 @@ router.post('/', async (req, res, next) => {
         }
 
         const normalizedRules = normalizeRulesInput(rules);
+        const interestOnly = true;
+        if (templateSnapshot.name !== templateName || !Array.isArray(templateSnapshot.components))
+            return res.status(400).json({ error: 'Template mismatch.' });
+        const issue = await validateFlow(userId, normalizedRules, interestOnly, templateSnapshot);
+        if (issue) return res.status(400).json({ error: issue });
+        const audience = prepareAudience(Array.isArray(recipients) ? recipients : []);
         const { valid: validRecipients, invalid: invalidRecipients } = normalizeRecipientsInput(
-            recipients,
+            audience.people,
             templateSnapshot,
-            variableMapping
+            variableMapping,
         );
 
-        if (launchNow && validRecipients.length === 0) {
+        if (audience.invalid || invalidRecipients.length)
+            return res.status(400).json({ error: 'Resolve invalid numbers before saving.' });
+
+        if (validRecipients.length === 0) {
             return res.status(400).json({ error: 'Add at least one valid recipient before launching.' });
         }
 
+        if (scheduledAt && new Date(scheduledAt) <= new Date())
+            return res.status(400).json({ error: 'Schedule must be in the future.' });
         const parsedSchedule = scheduledAt ? new Date(scheduledAt) : null;
         if (parsedSchedule && Number.isNaN(parsedSchedule.getTime())) {
             return res.status(400).json({ error: 'Invalid scheduledAt date.' });
@@ -325,60 +338,109 @@ router.post('/', async (req, res, next) => {
             initialStatus = 'SENDING';
         }
 
-        const campaign = await prisma.campaign.create({
-            data: {
-                userId,
-                name: String(name).trim().slice(0, 120),
-                description: description ? String(description).trim().slice(0, 1000) : null,
-                status: initialStatus,
-                templateName: String(templateName).trim(),
-                templateLanguage: String(templateLanguage || 'en_US').slice(0, 32),
-                templateCategory: templateCategory ? String(templateCategory).slice(0, 32) : null,
-                templateSnapshot,
-                variableMapping: variableMapping && typeof variableMapping === 'object' ? variableMapping : {},
-                mediaUrl: mediaUrl ? String(mediaUrl).trim() : null,
-                mediaId: mediaId ? String(mediaId).trim() : null,
-                batchSize: Math.max(1, Math.min(100, Number(batchSize) || 10)),
-                batchDelaySec: Math.max(0, Math.min(300, Number(batchDelaySec) || 3)),
-                perMessageDelayMs: Math.max(100, Math.min(10000, Number(perMessageDelayMs) || 350)),
-                followUpDelayHours: Math.max(1, Math.min(168, Number(followUpDelayHours) || 24)),
-                webhookUrl: webhookUrl ? String(webhookUrl).trim() : null,
-                webhookSecret: webhookSecret ? String(webhookSecret).trim() : null,
-                pushAlertsEnabled: Boolean(pushAlertsEnabled),
-                emailAlertsEnabled: Boolean(emailAlertsEnabled),
-                scheduledAt: parsedSchedule,
-                startedAt: initialStatus === 'SENDING' ? new Date() : null,
-                rules: {
-                    create: normalizedRules,
-                },
-            },
-            include: {
-                rules: { orderBy: { priority: 'asc' } },
-            },
-        });
-
-        if (validRecipients.length > 0) {
-            await prisma.campaignRecipient.createMany({
-                data: validRecipients.map((r) => ({
-                    campaignId: campaign.id,
-                    phoneNumber: r.phoneNumber,
-                    contactName: r.contactName,
-                    variables: r.variables,
-                    customFields: r.customFields,
-                    deliveryStatus: 'PENDING',
-                    outcome: 'NO_REPLY',
-                })),
-                skipDuplicates: true,
+        if (initialStatus !== 'DRAFT' && (!liveEnabled() || req.body.confirmWave !== 1))
+            return res.status(409).json({ error: 'Live dispatch disabled or wave not confirmed. Save a draft.' });
+        const blocked = new Set(
+            (await prisma.campaignSuppression.findMany({ where: { userId } })).map((x) => x.phone),
+        );
+        const size = Math.max(1, Math.min(100, Math.floor(Number(batchSize) || 5)));
+        const rows = [],
+            links = [];
+        let eligible = 0;
+        for (const r of validRecipients) {
+            const id = randomUUID();
+            const reason = r.excluded
+                ? 'Excluded by source'
+                : blocked.has(r.phoneNumber)
+                  ? 'Opted out'
+                  : !r.evidence
+                    ? 'Missing consent evidence'
+                    : r.shared && !r.confirmed
+                      ? 'Shared number needs review'
+                      : null;
+            if (
+                !reason &&
+                r.shared &&
+                normalizedRules.some((rule) =>
+                    ['bodyText', 'headerText', 'footerText'].some((k) =>
+                        /\{\{\s*(?:student|parent|contact|name)/i.test(rule.actionConfig[k] || ''),
+                    ),
+                )
+            )
+                return res.status(400).json({ error: 'Use a generic Flow for shared phones.' });
+            if (
+                !reason &&
+                Object.values(r.variables).some((group) => Object.values(group).some((value) => !value))
+            )
+                return res
+                    .status(400)
+                    .json({ error: 'Missing template values. Supply neutral fallbacks for shared numbers.' });
+            rows.push({
+                id,
+                phoneNumber: r.phoneNumber,
+                contactName: r.contactName,
+                variables: r.variables,
+                customFields: r.customFields,
+                evidence: r.evidence || null,
+                consentAt: r.evidence ? new Date() : null,
+                deliveryStatus: reason ? 'SKIPPED' : 'PENDING',
+                errorMessage: reason,
+                ...(reason ? { wave: 0, batch: 0, sequence: 0 } : placement(eligible++, size)),
             });
+            for (const link of r.links) links.push({ ...link, recipientId: id });
         }
+        if (initialStatus !== 'DRAFT' && !eligible)
+            return res.status(400).json({ error: 'No eligible recipients.' });
+        const liveSettings =
+            initialStatus === 'DRAFT' ? null : await prisma.userSettings.findUnique({ where: { id: userId } });
+        if (initialStatus !== 'DRAFT' && !liveSettings?.phoneNumberId)
+            return res.status(409).json({ error: 'Configure the sender first.' });
+        const campaign = await prisma.$transaction(
+            async (db) => {
+                const created = await db.campaign.create({
+                    data: {
+                        userId,
+                        name: String(name).trim().slice(0, 120),
+                        description: description ? String(description).trim().slice(0, 1000) : null,
+                        status: initialStatus,
+                        senderId: liveSettings?.phoneNumberId,
+                        interestOnly,
+                        purpose: String(templateCategory || 'marketing'),
+                        templateName: String(templateName).trim(),
+                        templateLanguage: String(templateLanguage || 'en_US').slice(0, 32),
+                        templateCategory: templateCategory ? String(templateCategory).slice(0, 32) : null,
+                        templateSnapshot,
+                        variableMapping:
+                            variableMapping && typeof variableMapping === 'object' ? variableMapping : {},
+                        mediaUrl: mediaUrl ? String(mediaUrl).trim() : null,
+                        mediaId: mediaId ? String(mediaId).trim() : null,
+                        batchSize: size,
+                        batchDelaySec: Math.max(0, Math.min(300, Number(batchDelaySec) || 3)),
+                        perMessageDelayMs: Math.max(100, Math.min(10000, Number(perMessageDelayMs) || 350)),
+                        followUpDelayHours: Math.max(1, Math.min(168, Number(followUpDelayHours) || 24)),
+                        webhookUrl: webhookUrl ? String(webhookUrl).trim() : null,
+                        webhookSecret: webhookSecret ? String(webhookSecret).trim() : null,
+                        pushAlertsEnabled: Boolean(pushAlertsEnabled),
+                        emailAlertsEnabled: Boolean(emailAlertsEnabled),
+                        scheduledAt: parsedSchedule,
+                        startedAt: initialStatus === 'SENDING' ? new Date() : null,
+                        rules: {
+                            create: normalizedRules,
+                        },
+                    },
+                    include: {
+                        rules: { orderBy: { priority: 'asc' } },
+                    },
+                });
 
-        if (initialStatus === 'SENDING') {
-            if (process.env.VERCEL) {
-                await processCampaignQueue(campaign.id);
-            } else {
-                triggerCampaignDispatch(campaign.id);
-            }
-        }
+                await db.campaignRecipient.createMany({
+                    data: rows.map((r) => ({ ...r, campaignId: created.id })),
+                });
+                if (links.length) await db.campaignStudentLink.createMany({ data: links });
+                return created;
+            },
+            { timeout: 30000 },
+        );
 
         const statsMap = await getCampaignSummaryStats([campaign.id]);
         res.status(201).json({
@@ -389,6 +451,9 @@ router.post('/', async (req, res, next) => {
                 recipientsSummary: {
                     imported: validRecipients.length,
                     skippedInvalid: invalidRecipients.length,
+                    eligible,
+                    held: rows.length - eligible,
+                    shared: audience.shared,
                 },
             },
         });
@@ -429,6 +494,7 @@ router.get('/:id/analytics', async (req, res, next) => {
         if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid campaign ID' });
 
         const analytics = await getCampaignAnalytics(userId, id);
+        if (analytics) analytics.campaign.live = liveEnabled();
         if (!analytics) return res.status(404).json({ error: 'Campaign not found' });
 
         res.json({ success: true, data: analytics });
@@ -454,10 +520,15 @@ router.get('/:id/recipients', async (req, res, next) => {
         const filter = String(req.query.filter || 'ALL').toUpperCase();
         const search = req.query.search ? String(req.query.search).trim() : '';
         const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
-        const pageSize = Math.min(100, Math.max(10, Number.parseInt(String(req.query.pageSize || '25'), 10) || 25));
+        const pageSize = Math.min(
+            100,
+            Math.max(10, Number.parseInt(String(req.query.pageSize || '25'), 10) || 25),
+        );
 
         const where = { campaignId: id };
-        const dropoffCutoff = new Date(Date.now() - Math.max(1, campaign.followUpDelayHours || 24) * 60 * 60 * 1000);
+        const dropoffCutoff = new Date(
+            Date.now() - Math.max(1, campaign.followUpDelayHours || 24) * 60 * 60 * 1000,
+        );
 
         switch (filter) {
             case 'SUBMITTED':
@@ -491,6 +562,12 @@ router.get('/:id/recipients', async (req, res, next) => {
                 where.outcome = 'NO_REPLY';
                 where.deliveryStatus = { in: ['SENT', 'DELIVERED', 'READ'] };
                 break;
+            case 'ACCEPTED':
+            case 'UNCONFIRMED':
+            case 'SKIPPED':
+            case 'HELD':
+                where.deliveryStatus = filter;
+                break;
             case 'FAILED':
                 where.deliveryStatus = 'FAILED';
                 break;
@@ -503,6 +580,7 @@ router.get('/:id/recipients', async (req, res, next) => {
 
         if (search) {
             const searchClause = [
+                { links: { some: { studentId: { contains: search, mode: 'insensitive' } } } },
                 { phoneNumber: { contains: search, mode: 'insensitive' } },
                 { contactName: { contains: search, mode: 'insensitive' } },
                 { clickedButton: { contains: search, mode: 'insensitive' } },
@@ -521,6 +599,8 @@ router.get('/:id/recipients', async (req, res, next) => {
             prisma.campaignRecipient.findMany({
                 where,
                 include: {
+                    links: true,
+                    history: true,
                     flowSubmission: {
                         select: {
                             id: true,
@@ -534,6 +614,8 @@ router.get('/:id/recipients', async (req, res, next) => {
                     { buttonClickedAt: { sort: 'desc', nulls: 'last' } },
                     { sentAt: { sort: 'desc', nulls: 'last' } },
                     { createdAt: 'asc' },
+                    { sequence: 'asc' },
+                    { id: 'asc' },
                 ],
                 skip: (page - 1) * pageSize,
                 take: pageSize,
@@ -571,6 +653,8 @@ router.get('/:id/recipients/:recipientId/events', async (req, res, next) => {
             where: { id: recipientId, campaignId: id, campaign: { userId } },
             include: {
                 flowSubmission: { select: { id: true, responseData: true, submittedAt: true } },
+                links: true,
+                history: true,
                 events: { orderBy: { occurredAt: 'asc' } },
             },
         });
@@ -583,50 +667,74 @@ router.get('/:id/recipients/:recipientId/events', async (req, res, next) => {
 });
 
 // POST /api/campaigns/:id/launch — Start or resume dispatching a campaign
+// Only a reviewed wave may transition into the worker queue.
 router.post('/:id/launch', async (req, res, next) => {
     try {
         const userId = getUserId(req, res);
         if (!userId) return;
-        const { id } = req.params;
-        if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid campaign ID' });
-
+        if (!liveEnabled()) return res.status(409).json({ error: 'Live campaign dispatch is disabled.' });
         const campaign = await prisma.campaign.findFirst({
-            where: { id, userId },
-            select: { id: true, status: true, startedAt: true },
+            where: { id: req.params.id, userId },
+            include: { rules: true },
         });
-        if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
-
-        const pendingCount = await prisma.campaignRecipient.count({
-            where: { campaignId: id, deliveryStatus: 'PENDING' },
-        });
-        if (pendingCount === 0) {
-            return res.status(400).json({ error: 'No pending recipients left to send.' });
+        if (!campaign) return res.sendStatus(404);
+        if (!campaign.interestOnly)
+            return res
+                .status(409)
+                .json({ error: 'Recreate this legacy campaign with verified consent and a published Flow.' });
+        if (!['DRAFT', 'PAUSED'].includes(campaign.status) || req.body?.confirmWave !== campaign.wave) {
+            return res.status(409).json({ error: 'Refresh and confirm the current wave first.' });
         }
-
-        const now = new Date();
-        const updated = await prisma.campaign.update({
-            where: { id },
-            data: {
-                status: 'SENDING',
-                startedAt: campaign.startedAt || now,
-                pausedAt: null,
+        const issue = await validateFlow(userId, campaign.rules, campaign.interestOnly, campaign.templateSnapshot);
+        if (issue) return res.status(400).json({ error: issue });
+        const settings = await prisma.userSettings.findUnique({ where: { id: userId } });
+        const health = await inspectHealth(campaign, settings);
+        if (!health.ok) return res.status(409).json({ error: health.reason });
+        const pending = await prisma.campaignRecipient.count({
+            where: {
+                campaignId: campaign.id,
+                wave: campaign.wave,
+                deliveryStatus: 'PENDING',
+                evidence: { not: null },
             },
         });
+        if (!pending && campaign.status === 'DRAFT')
+            return res.status(409).json({ error: 'No verified phone in this wave.' });
+        const changed = await prisma.campaign.updateMany({
+            where: {
+                id: campaign.id,
+                status: campaign.status,
+                wave: campaign.wave,
+                updatedAt: campaign.updatedAt,
+            },
+            data: {
+                status: 'SENDING',
+                health,
+                senderId: settings.phoneNumberId,
+                startedAt: campaign.startedAt || new Date(),
+                pausedAt: null,
+                pauseReason: null,
+            },
+        });
+        if (!changed.count) return res.sendStatus(409);
+        res.json({ success: true, pending });
+    } catch (err) {
+        next(err);
+    }
+});
 
-        await publishRealtimeCampaignUpdate({
-            campaignId: id,
-            eventType: 'CAMPAIGN_STARTED',
-            timestamp: now.toISOString(),
-        }).catch(() => {});
-
-        if (process.env.VERCEL) {
-            await processCampaignQueue(id);
-        } else {
-            triggerCampaignDispatch(id);
-        }
-        res.json({ success: true, data: updated, pendingCount });
-    } catch (error) {
-        next(error);
+router.post('/:id/recipients/:recipientId/suppress', async (req, res, next) => {
+    try {
+        const userId = getUserId(req, res);
+        if (!userId) return;
+        const r = await prisma.campaignRecipient.findFirst({
+            where: { id: req.params.recipientId, campaignId: req.params.id, campaign: { userId } },
+        });
+        if (!r) return res.sendStatus(404);
+        await suppressPhone(userId, r.phoneNumber, 'Manual opt-out');
+        res.json({ success: true });
+    } catch (e) {
+        next(e);
     }
 });
 
@@ -642,11 +750,12 @@ router.post('/:id/pause', async (req, res, next) => {
         if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
 
         const now = new Date();
-        const updated = await prisma.campaign.update({
-            where: { id },
-            data: { status: 'PAUSED', pausedAt: now },
+        const updated = await prisma.campaign.updateMany({
+            where: { id, userId, status: { in: ['SENDING', 'SCHEDULED'] } },
+            data: { status: 'PAUSED', pausedAt: now, pauseReason: 'Paused by operator' },
         });
 
+        if (!updated.count) return res.status(409).json({ error: 'Campaign is no longer running.' });
         await publishRealtimeCampaignUpdate({
             campaignId: id,
             eventType: 'CAMPAIGN_PAUSED',
@@ -659,42 +768,42 @@ router.post('/:id/pause', async (req, res, next) => {
     }
 });
 
-// POST /api/campaigns/:id/retry-failed — Re-queue all FAILED recipients and resume
+// Only confirmed transient rejections may be reviewed for retry. Never dispatch from this request.
 router.post('/:id/retry-failed', async (req, res, next) => {
     try {
         const userId = getUserId(req, res);
         if (!userId) return;
-        const { id } = req.params;
-        if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid campaign ID' });
-
-        const campaign = await prisma.campaign.findFirst({ where: { id, userId }, select: { id: true } });
-        if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
-
-        const reset = await prisma.campaignRecipient.updateMany({
-            where: { campaignId: id, deliveryStatus: 'FAILED' },
-            data: {
-                deliveryStatus: 'PENDING',
-                errorMessage: null,
-                failedAt: null,
-            },
+        const id = req.params.id;
+        const count = await prisma.$transaction(async (db) => {
+            if (!(await db.campaign.findFirst({ where: { id, userId, status: { in: ['COMPLETED', 'PAUSED'] } } })))
+                return 0;
+            const first = await db.campaignRecipient.findFirst({
+                where: { campaignId: id, ...retryable },
+                orderBy: { wave: 'asc' },
+            });
+            if (!first) return 0;
+            const reset = await db.campaignRecipient.updateMany({
+                where: { campaignId: id, wave: first.wave, ...retryable },
+                data: { deliveryStatus: 'PENDING', failedAt: null, errorMessage: null, errorCode: null },
+            });
+            await db.campaign.update({
+                where: { id },
+                data: {
+                    status: 'PAUSED',
+                    wave: first.wave,
+                    completedAt: null,
+                    pauseReason: 'Retry ready for review',
+                },
+            });
+            return reset.count;
         });
-        if (reset.count === 0) {
-            return res.status(400).json({ error: 'No failed recipients to retry.' });
-        }
-
-        await prisma.campaign.update({
-            where: { id },
-            data: { status: 'SENDING', pausedAt: null, completedAt: null },
-        });
-
-        if (process.env.VERCEL) {
-            await processCampaignQueue(id);
-        } else {
-            void processCampaignQueue(id);
-        }
-        res.json({ success: true, requeued: reset.count });
-    } catch (error) {
-        next(error);
+        if (!count)
+            return res.status(409).json({
+                error: 'No confirmed temporary rejections available. Pause first or review the failure details.',
+            });
+        res.json({ success: true, requeued: count });
+    } catch (err) {
+        next(err);
     }
 });
 
@@ -707,6 +816,7 @@ router.get('/:id/export', async (req, res, next) => {
         if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid campaign ID' });
 
         const exported = await exportCampaignCsv(userId, id, {
+            students: req.query.view === 'students',
             outcome: req.query.outcome ? String(req.query.outcome).toUpperCase() : null,
             deliveryStatus: req.query.deliveryStatus ? String(req.query.deliveryStatus).toUpperCase() : null,
         });
@@ -731,7 +841,11 @@ router.delete('/:id', async (req, res, next) => {
         const existing = await prisma.campaign.findFirst({ where: { id, userId }, select: { id: true } });
         if (!existing) return res.status(404).json({ error: 'Campaign not found' });
 
-        await prisma.campaign.delete({ where: { id } });
+        const deleted = await prisma.campaign.deleteMany({
+            where: { id, userId, status: { in: ['DRAFT', 'CANCELLED', 'SCHEDULED'] }, startedAt: null },
+        });
+        if (!deleted.count)
+            return res.status(409).json({ error: 'Campaigns with dispatch history are retained for tracking.' });
         res.json({ success: true });
     } catch (error) {
         next(error);

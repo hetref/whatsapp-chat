@@ -1,29 +1,11 @@
-export type CampaignStatus =
-  | "DRAFT"
-  | "SCHEDULED"
-  | "SENDING"
-  | "PAUSED"
-  | "COMPLETED"
-  | "CANCELLED"
-  | "FAILED";
+export type CampaignStatus = "DRAFT" | "SCHEDULED" | "SENDING" | "PAUSED" | "COMPLETED" | "CANCELLED" | "FAILED";
 
 export type CampaignRuleTriggerType = "BUTTON_CLICK" | "KEYWORD" | "ANY_REPLY";
 export type CampaignRuleActionType = "SEND_FLOW" | "SEND_TEXT" | "SEND_TEMPLATE" | "NO_ACTION";
 export type CampaignDeliveryStatus =
-  | "PENDING"
-  | "SENDING"
-  | "SENT"
-  | "DELIVERED"
-  | "READ"
-  | "FAILED"
-  | "SKIPPED";
+  "ACCEPTED" | "HELD" | "UNCONFIRMED" | "PENDING" | "SENDING" | "SENT" | "DELIVERED" | "READ" | "FAILED" | "SKIPPED";
 export type CampaignOutcome =
-  | "NO_REPLY"
-  | "REPLIED_OTHER"
-  | "NOT_INTERESTED"
-  | "INTERESTED"
-  | "FLOW_SENT"
-  | "FORM_SUBMITTED";
+  "NO_REPLY" | "REPLIED_OTHER" | "NOT_INTERESTED" | "INTERESTED" | "FLOW_SENT" | "FORM_SUBMITTED";
 
 export interface CampaignStats {
   total: number;
@@ -78,7 +60,13 @@ export interface CampaignListItem {
 }
 
 export interface CampaignAnalyticsData {
+  coverage: { students: number; all: number; partial: number; none: number };
   campaign: {
+    live: boolean;
+    wave: number;
+    wavePending: number;
+    pauseReason: string | null;
+    health?: { checkedAt?: string; phone?: string; remaining?: number; reason?: string };
     id: string;
     name: string;
     description: string | null;
@@ -97,6 +85,12 @@ export interface CampaignAnalyticsData {
     updatedAt: string;
   };
   funnel: {
+    outstanding: number;
+    accepted: number;
+    held: number;
+    unconfirmed: number;
+    flowFailed: number;
+    flowQueued: number;
     total: number;
     pending: number;
     sending: number;
@@ -156,6 +150,14 @@ export interface CampaignAnalyticsData {
 }
 
 export interface CampaignRecipientItem {
+  links?: Array<{ studentId: string; role: string; school: string }>;
+  flowStatus: string | null;
+  decision: string | null;
+  wave: number;
+  batch: number;
+  attempts: number;
+  outboundMessageId: string | null;
+  flowMessageId: string | null;
   id: string;
   campaignId: string;
   contactId: string | null;
@@ -221,9 +223,7 @@ export function formatDateTime(iso: string | null | undefined): string {
 }
 
 export function formatFieldLabel(key: string): string {
-  return key
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return key.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 /**

@@ -7,6 +7,7 @@
         "build": "node --check src/index.js",
         "dev": "nodemon src/index.js",
         "start": "node src/index.js",
+        "campaign-worker": "node src/scripts/campaign-worker.js",
         "push:receipts": "node src/scripts/process-push-receipts.js",
         "test": "node --test tests/*.test.js"
     },

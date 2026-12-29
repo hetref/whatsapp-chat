@@ -1,9 +1,10 @@
+import { captureCampaignEvents } from "@repo/db/campaign-inbox";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { checkSubscriptionActive } from "@/lib/plan-limits";
 import { getOrCreateUser } from "@/lib/user-sync";
 import { recordFlowSubmissionAndNotify } from "@/lib/flows/flow-submission-webhook";
-import { forwardCampaignInboundEvent } from "@/lib/campaigns/webhook-bridge";
+
 import { publishChatMessageEvent, publishChatReactionEvent } from "@/lib/realtime";
 import {
   notifyNewIncomingMessage,
@@ -80,7 +81,11 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    const raw = await request.text();
+    if (!await captureCampaignEvents(raw, request.headers.get("x-hub-signature-256"))) {
+      return new NextResponse("Forbidden", { status: 403 });
+    }
+    const body = JSON.parse(raw);
     const entries = Array.isArray(body?.entry) ? body.entry : [];
     if (entries.length === 0) return new NextResponse("OK", { status: 200 });
 
@@ -364,35 +369,7 @@ export async function POST(request: NextRequest) {
               messageId: savedMessage.id,
             }).catch((err) => console.warn("[Webhook POST] Message push warning:", err));
 
-            if (
-              message.type === "button" ||
-              (message.type === "interactive" && !message.interactive?.nfm_reply) ||
-              message.type === "text"
-            ) {
-              const isButtonReply =
-                message.type === "button" ||
-                Boolean(message.interactive?.button_reply || message.interactive?.list_reply);
-              void forwardCampaignInboundEvent({
-                userId: businessOwnerId,
-                contactId: existingContact.id,
-                contactName: existingContact.customName || existingContact.whatsappName || null,
-                messageId: message.id,
-                contextMessageId: message.context?.id ? String(message.context.id) : null,
-                messageType: isButtonReply ? "button" : "text",
-                buttonText:
-                  message.button?.text ||
-                  message.interactive?.button_reply?.title ||
-                  message.interactive?.list_reply?.title ||
-                  null,
-                buttonPayload: message.button?.payload || null,
-                buttonId:
-                  message.interactive?.button_reply?.id ||
-                  message.interactive?.list_reply?.id ||
-                  null,
-                text: message.type === "text" ? message.text?.body || "" : null,
-                timestamp: messageTimestamp,
-              });
-            }
+
           } catch (messageError) {
             console.error("[Webhook POST] Error storing message:", messageError);
           }

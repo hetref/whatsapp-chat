@@ -6,6 +6,8 @@
     "main": "index.js",
     "types": "index.d.ts",
     "exports": {
+        "./campaign": "./campaign.js",
+        "./campaign-inbox": "./campaign-inbox.js",
         ".": {
             "types": "./index.d.ts",
             "import": "./index.js",

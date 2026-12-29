@@ -16,10 +16,14 @@ function median(values) {
 }
 
 function csvEscape(value) {
-    const str = value === null || value === undefined
-        ? ''
-        : (typeof value === 'object' ? JSON.stringify(value) : String(value));
-    return `"${str.replace(/"/g, '""')}"`;
+    const str =
+        value === null || value === undefined
+            ? ''
+            : typeof value === 'object'
+              ? JSON.stringify(value)
+              : String(value);
+    const safe = /^[=+@\-\t\r]/.test(str) ? "'" + str : str;
+    return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export async function getCampaignSummaryStats(campaignIds) {
@@ -100,7 +104,7 @@ export async function getCampaignSummaryStats(campaignIds) {
         entry.sentCumulative = totalSent;
         entry.deliveredCumulative = totalDelivered;
         entry.readCumulative = entry.read;
-        entry.deliveryRate = roundPct(totalDelivered, totalSent);
+        entry.deliveryRate = roundPct(totalDelivered, entry.total - entry.skipped);
         entry.interestRate = roundPct(totalInterested, denominator);
         entry.conversionRate = roundPct(entry.formSubmitted, denominator);
     }
@@ -121,6 +125,11 @@ export async function getCampaignAnalytics(userId, campaignId) {
         where: { campaignId },
         select: {
             id: true,
+            links: true,
+            flowStatus: true,
+            wave: true,
+            batch: true,
+            decision: true,
             deliveryStatus: true,
             outcome: true,
             clickedButton: true,
@@ -179,17 +188,32 @@ export async function getCampaignAnalytics(userId, campaignId) {
     for (const r of recipients) {
         total += 1;
         switch (r.deliveryStatus) {
-            case 'PENDING': pending += 1; break;
-            case 'SENDING': sending += 1; break;
-            case 'SENT': sentOnly += 1; break;
-            case 'DELIVERED': deliveredOnly += 1; break;
-            case 'READ': readOnly += 1; break;
-            case 'FAILED': failed += 1; break;
-            case 'SKIPPED': skipped += 1; break;
-            default: break;
+            case 'PENDING':
+                pending += 1;
+                break;
+            case 'SENDING':
+                sending += 1;
+                break;
+            case 'SENT':
+                sentOnly += 1;
+                break;
+            case 'DELIVERED':
+                deliveredOnly += 1;
+                break;
+            case 'READ':
+                readOnly += 1;
+                break;
+            case 'FAILED':
+                failed += 1;
+                break;
+            case 'SKIPPED':
+                skipped += 1;
+                break;
+            default:
+                break;
         }
 
-        const wasDispatched = ['SENT', 'DELIVERED', 'READ'].includes(r.deliveryStatus);
+        const wasDispatched = ['SENT', 'DELIVERED', 'READ'].includes(r.deliveryStatus) || r.outcome !== 'NO_REPLY';
         if (wasDispatched) {
             switch (r.outcome) {
                 case 'FORM_SUBMITTED':
@@ -273,12 +297,28 @@ export async function getCampaignAnalytics(userId, campaignId) {
         triggeredCount: ruleCounts.get(rule.id) || 0,
     }));
 
-    const timeline = Array.from(timelineBuckets.values()).sort((a, b) =>
-        a.bucket.localeCompare(b.bucket)
-    );
+    const timeline = Array.from(timelineBuckets.values()).sort((a, b) => a.bucket.localeCompare(b.bucket));
 
+    const coverage = studentCoverage(recipients);
+    const counts = Object.fromEntries(
+        ['ACCEPTED', 'HELD', 'UNCONFIRMED'].map((k) => [
+            k,
+            recipients.filter((r) => r.deliveryStatus === k).length,
+        ]),
+    );
     return {
+        coverage: {
+            students: coverage.length,
+            all: coverage.filter((s) => s.coverage === 'All').length,
+            partial: coverage.filter((s) => s.coverage === 'Partial').length,
+            none: coverage.filter((s) => s.coverage === 'None').length,
+        },
         campaign: {
+            wave: campaign.wave,
+            pauseReason: campaign.pauseReason,
+            health: campaign.health,
+            wavePending: recipients.filter((r) => r.wave === campaign.wave && r.deliveryStatus === 'PENDING')
+                .length,
             id: campaign.id,
             name: campaign.name,
             description: campaign.description,
@@ -297,6 +337,12 @@ export async function getCampaignAnalytics(userId, campaignId) {
             updatedAt: campaign.updatedAt,
         },
         funnel: {
+            accepted: counts.ACCEPTED,
+            held: counts.HELD,
+            unconfirmed: counts.UNCONFIRMED,
+            outstanding: total - deliveredCumulative - failed - skipped,
+            flowFailed: recipients.filter((r) => ['FAILED', 'UNCONFIRMED'].includes(r.flowStatus)).length,
+            flowQueued: recipients.filter((r) => r.flowStatus === 'QUEUED').length,
             total,
             pending,
             sending,
@@ -322,7 +368,7 @@ export async function getCampaignAnalytics(userId, campaignId) {
             pendingOrSending: pending + sending,
         },
         rates: {
-            deliveryRate: roundPct(deliveredCumulative, sentCumulative),
+            deliveryRate: roundPct(deliveredCumulative, total - skipped),
             readRate: roundPct(readCumulative, deliveredCumulative),
             replyRate: roundPct(totalReplied, outcomeDenom),
             interestRate: roundPct(interestedTotal, outcomeDenom),
@@ -342,7 +388,24 @@ export async function getCampaignAnalytics(userId, campaignId) {
     };
 }
 
-export async function exportCampaignCsv(userId, campaignId, { outcome = null, deliveryStatus = null } = {}) {
+export function studentCoverage(recipients) {
+    const map = new Map();
+    for (const r of recipients)
+        for (const l of r.links) {
+            const row = map.get(l.studentId) || { student: l.studentId, school: l.school, phones: [] };
+            row.phones.push({ role: l.role, status: r.deliveryStatus, phone: r.phoneNumber });
+            map.set(l.studentId, row);
+        }
+    return [...map.values()].map((row) => {
+        const count = row.phones.filter((p) => ['DELIVERED', 'READ'].includes(p.status)).length;
+        return { ...row, coverage: count === row.phones.length ? 'All' : count ? 'Partial' : 'None' };
+    });
+}
+export async function exportCampaignCsv(
+    userId,
+    campaignId,
+    { outcome = null, deliveryStatus = null, students = false } = {},
+) {
     const campaign = await prisma.campaign.findFirst({
         where: { id: campaignId, userId },
         select: { id: true, name: true },
@@ -351,7 +414,21 @@ export async function exportCampaignCsv(userId, campaignId, { outcome = null, de
 
     const where = { campaignId };
     if (outcome && outcome !== 'ALL') {
-        if (outcome === 'INTERESTED_PENDING') {
+        if (['INTERESTED_WARM', 'INTERESTED_DROPPED'].includes(outcome)) {
+            const details = await prisma.campaign.findUnique({ where: { id: campaignId } });
+            const compare = {
+                [outcome === 'INTERESTED_WARM' ? 'gte' : 'lt']: new Date(
+                    Date.now() - details.followUpDelayHours * 3600000,
+                ),
+            };
+            where.outcome = { in: ['INTERESTED', 'FLOW_SENT'] };
+            where.OR = [{ flowSentAt: compare }, { flowSentAt: null, buttonClickedAt: compare }];
+        } else if (outcome === 'PENDING') where.deliveryStatus = { in: ['PENDING', 'SENDING'] };
+        else if (outcome === 'NO_REPLY') {
+            where.deliveryStatus = { in: ['SENT', 'DELIVERED', 'READ'] };
+            where.outcome = 'NO_REPLY';
+        } else if (outcome === 'SUBMITTED') where.outcome = 'FORM_SUBMITTED';
+        else if (outcome === 'INTERESTED_PENDING') {
             where.outcome = { in: ['INTERESTED', 'FLOW_SENT'] };
         } else {
             where.outcome = outcome;
@@ -364,6 +441,8 @@ export async function exportCampaignCsv(userId, campaignId, { outcome = null, de
     const recipients = await prisma.campaignRecipient.findMany({
         where,
         include: {
+            links: true,
+            history: { orderBy: { createdAt: 'asc' } },
             flowSubmission: {
                 select: { responseData: true, submittedAt: true },
             },
@@ -371,6 +450,28 @@ export async function exportCampaignCsv(userId, campaignId, { outcome = null, de
         orderBy: [{ flowSubmittedAt: 'desc' }, { createdAt: 'asc' }],
     });
 
+    if (students) {
+        const lines = studentCoverage(recipients).map((row) =>
+            [
+                row.student,
+                row.school,
+                ...['Main', 'Alternate'].flatMap((role) => {
+                    const selected = row.phones.filter((p) => p.role === role);
+                    return [
+                        selected.map((p) => p.phone).join(', '),
+                        selected.map((p) => p.status).join(', ') || 'Not supplied',
+                    ];
+                }),
+                row.coverage,
+            ]
+                .map(csvEscape)
+                .join(','),
+        );
+        return {
+            filename: 'student-coverage.csv',
+            csv: ['Student ID,School,Main,Main status,Alternate,Alternate status,Coverage', ...lines].join('\n'),
+        };
+    }
     const customKeys = new Set();
     const flowKeys = new Set();
 
@@ -390,6 +491,21 @@ export async function exportCampaignCsv(userId, campaignId, { outcome = null, de
     const flowKeyList = Array.from(flowKeys);
 
     const headers = [
+        'Campaign ID',
+        'Recipient ID',
+        'Wave',
+        'Batch',
+        'Student links',
+        'Attempts',
+        'Accepted at',
+        'Message ID',
+        'Error code',
+        'Last attempt failed at',
+        'Next action',
+        'Decision',
+        'Flow status',
+        'Flow message ID',
+        'Attempt history',
         'Phone Number',
         'Contact Name',
         'Delivery Status',
@@ -409,11 +525,37 @@ export async function exportCampaignCsv(userId, campaignId, { outcome = null, de
 
     const rows = recipients.map((r) => {
         const cf = r.customFields && typeof r.customFields === 'object' ? r.customFields : {};
-        const rd = r.flowSubmission?.responseData && typeof r.flowSubmission.responseData === 'object'
-            ? r.flowSubmission.responseData
-            : {};
+        const rd =
+            r.flowSubmission?.responseData && typeof r.flowSubmission.responseData === 'object'
+                ? r.flowSubmission.responseData
+                : {};
 
         return [
+            campaignId,
+            r.id,
+            r.wave,
+            r.batch,
+            r.links,
+            r.attempts,
+            r.acceptedAt?.toISOString(),
+            r.outboundMessageId,
+            r.errorCode,
+            r.failedAt?.toISOString(),
+            r.deliveryStatus === 'SKIPPED'
+                ? r.errorMessage
+                : r.deliveryStatus === 'UNCONFIRMED'
+                  ? 'Reconcile before retry'
+                  : r.deliveryStatus === 'FAILED'
+                    ? 'Review provider error'
+                    : ['SENDING', 'ACCEPTED', 'HELD', 'SENT'].includes(r.deliveryStatus)
+                      ? 'Await receipt'
+                      : r.deliveryStatus === 'PENDING'
+                        ? 'Await dispatch'
+                        : '',
+            r.decision,
+            r.flowStatus,
+            r.flowMessageId,
+            r.history,
             r.phoneNumber,
             r.contactName || '',
             r.deliveryStatus,
@@ -429,10 +571,16 @@ export async function exportCampaignCsv(userId, campaignId, { outcome = null, de
             r.errorMessage || '',
             ...customKeyList.map((k) => cf[k] ?? ''),
             ...flowKeyList.map((k) => rd[k] ?? ''),
-        ].map(csvEscape).join(',');
+        ]
+            .map(csvEscape)
+            .join(',');
     });
 
-    const slug = campaign.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'campaign';
+    const slug =
+        campaign.name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '') || 'campaign';
     return {
         filename: `${slug}-report-${new Date().toISOString().slice(0, 10)}.csv`,
         csv: [headers.map(csvEscape).join(','), ...rows].join('\n'),

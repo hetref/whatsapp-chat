@@ -279,6 +279,8 @@ export async function sendTemplateAndPersist({
     mediaUrl = null,
     mediaId = null,
     extraMediaData = {},
+    onAccepted = null,
+    campaignAttemptId = null,
     settings: providedSettings = null,
 }) {
     const settings = providedSettings || await getUserWhatsAppSettings(userId);
@@ -343,14 +345,14 @@ export async function sendTemplateAndPersist({
     }
 
     const rawLang = typeof language === 'object' && language !== null ? language.code : language;
-    const initialLang = await resolveTemplateLocale({
+    const initialLang = onAccepted ? rawLang : await resolveTemplateLocale({
         templateName,
         preferredLang: rawLang,
         accessToken: settings.accessToken,
         businessAccountId: settings.businessAccountId,
         apiVersion,
     });
-    const uniqueLocales = Array.from(new Set([initialLang, ...getCandidateLocales(initialLang)]));
+    const uniqueLocales = onAccepted ? [initialLang] : Array.from(new Set([initialLang, ...getCandidateLocales(initialLang)]));
 
     let metaResult = null;
     let usedLocale = initialLang;
@@ -361,6 +363,7 @@ export async function sendTemplateAndPersist({
             messaging_product: 'whatsapp',
             to: cleanTo,
             type: 'template',
+            ...(campaignAttemptId?{biz_opaque_callback_data:campaignAttemptId}:{}),
             template: {
                 name: templateName,
                 language: { code: testLocale },
@@ -374,7 +377,7 @@ export async function sendTemplateAndPersist({
                 Authorization: `Bearer ${settings.accessToken}`,
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify(payload),
+            body: JSON.stringify(payload), signal: AbortSignal.timeout(20000),
         });
 
         if (response.ok) {
@@ -407,6 +410,7 @@ export async function sendTemplateAndPersist({
         throw new Error('No message ID returned from WhatsApp API');
     }
 
+    if (onAccepted) await onAccepted({messageId, contact, held:metaResult.messages[0].message_status==='held_for_quality_assessment'});
     const formatted = buildFormattedTemplateComponents({
         templateData,
         variables,
@@ -474,6 +478,8 @@ export async function sendFlowAndPersist({
     screen = null,
     flowToken = null,
     extraMediaData = {},
+    onAccepted = null,
+    campaignAttemptId = null,
     settings: providedSettings = null,
 }) {
     const settings = providedSettings || await getUserWhatsAppSettings(userId);
@@ -502,6 +508,7 @@ export async function sendFlowAndPersist({
         recipient_type: 'individual',
         to: cleanTo,
         type: 'interactive',
+        ...(campaignAttemptId?{biz_opaque_callback_data:campaignAttemptId}:{}),
         interactive: {
             type: 'flow',
             ...(headerText ? { header: { type: 'text', text: String(headerText).slice(0, 60) } } : {}),
@@ -520,7 +527,7 @@ export async function sendFlowAndPersist({
             Authorization: `Bearer ${settings.accessToken}`,
             'Content-Type': 'application/json',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(payload), signal: AbortSignal.timeout(20000),
     });
 
     if (!response.ok) {
@@ -538,6 +545,7 @@ export async function sendFlowAndPersist({
         throw new Error('No message ID returned from WhatsApp API for Flow');
     }
 
+    if (onAccepted) await onAccepted({messageId, contact});
     const timestamp = new Date();
     const mediaData = {
         type: 'flow',

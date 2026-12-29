@@ -1,3 +1,4 @@
+import { captureCampaignEvents } from '@repo/db/campaign-inbox';
 import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@repo/db';
@@ -5,9 +6,6 @@ import { chatEventBus } from '../services/event-bus.service.js';
 import { sendFlowSubmissionEmail } from '../services/email.service.js';
 import { notifyNewIncomingMessage, notifyNewIncomingReaction } from '../services/push.service.js';
 import {
-    handleCampaignFlowSubmission,
-    handleCampaignInboundEvent,
-    handleCampaignStatusEvent,
     parseCampaignFlowToken,
 } from '../services/campaign-engine.service.js';
 
@@ -75,7 +73,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
     let flowMetaId = null;
     const contextMessageId = message.context?.id ? String(message.context.id) : null;
     const rawFlowToken = typeof responseData.flow_token === 'string' ? responseData.flow_token : null;
-    const isCampaignFlowToken = Boolean(parseCampaignFlowToken(rawFlowToken));
+    if(parseCampaignFlowToken(rawFlowToken))return null; // Stored through the signed inbox.
 
     if (contextMessageId) {
         const originatingMessage = await prisma.message.findFirst({
@@ -95,29 +93,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
         }
     }
 
-    if (!flowMetaId && isCampaignFlowToken) {
-        const cmpRecipient = await prisma.campaignRecipient.findFirst({
-            where: {
-                OR: [
-                    { flowToken: rawFlowToken },
-                    { id: parseCampaignFlowToken(rawFlowToken).recipientId },
-                ],
-                campaign: { userId },
-            },
-            select: { flowMessageId: true, matchedRuleId: true },
-        });
-        if (cmpRecipient?.matchedRuleId) {
-            const rule = await prisma.campaignRule.findUnique({
-                where: { id: cmpRecipient.matchedRuleId },
-                select: { actionConfig: true },
-            });
-            const cfg = parseJsonObject(rule?.actionConfig);
-            if (cfg?.metaFlowId) flowMetaId = String(cfg.metaFlowId);
-            else if (cfg?.flowId) flowMetaId = String(cfg.flowId);
-        }
-    }
-
-    if (!flowMetaId && rawFlowToken && rawFlowToken !== 'unused' && !isCampaignFlowToken) {
+    if (!flowMetaId && rawFlowToken && rawFlowToken !== 'unused') {
         const tokenMatch = rawFlowToken.match(/flow_(\d+)_/);
         flowMetaId = tokenMatch ? tokenMatch[1] : rawFlowToken;
     }
@@ -141,7 +117,7 @@ async function storeFlowSubmission({ message, userId, contact, submittedAt }) {
             },
         });
     }
-    if (!flow && !isCampaignFlowToken) {
+    if (!flow) {
         flow = await prisma.whatsAppFlow.findFirst({
             where: { userId },
             orderBy: { updatedAt: 'desc' },
@@ -306,15 +282,6 @@ async function processStatusUpdate(statusItem, metadata = null) {
     });
 
     if (!existingMessage) {
-        // Still forward to campaign engine in case a status webhook arrives just before message write
-        void handleCampaignStatusEvent({
-            messageId,
-            status: targetStatus,
-            timestamp: statusDate.toISOString(),
-            errorMessage: Array.isArray(statusItem.errors) && statusItem.errors[0]
-                ? (statusItem.errors[0].error_data?.details || statusItem.errors[0].message || statusItem.errors[0].title || `Error code ${statusItem.errors[0].code}`)
-                : null,
-        }).catch(() => {});
         return;
     }
 
@@ -381,14 +348,6 @@ async function processStatusUpdate(statusItem, metadata = null) {
             timestamp: statusDate.toISOString(),
         });
 
-        void handleCampaignStatusEvent({
-            messageId: updated.id,
-            status: targetStatus,
-            timestamp: statusDate.toISOString(),
-            errorMessage: updated.errorMessage || null,
-        }).catch((err) => {
-            console.warn('[API Webhook Campaign Status] Error:', err?.message || err);
-        });
     } catch (err) {
         console.error(`[API Webhook Status] Error updating message status ${messageId}:`, err);
     }
@@ -399,6 +358,7 @@ async function processStatusUpdate(statusItem, metadata = null) {
  */
 async function handleWebhookPost(req, res, pathToken = null) {
     try {
+        if (!await captureCampaignEvents(req.webhookBytes, req.get('x-hub-signature-256'))) return res.sendStatus(403);
         const body = req.body;
 
         const entries = Array.isArray(body?.entry) ? body.entry : [];
@@ -691,19 +651,6 @@ async function handleWebhookPost(req, res, pathToken = null) {
                                         submittedAt: messageTimestamp,
                                     });
                                     if (submission) {
-                                        void handleCampaignFlowSubmission({
-                                            flowSubmissionId: submission.id,
-                                            userId: businessOwnerId,
-                                            contactId: existingContact.id,
-                                            contactName: submission.contactName,
-                                            messageId: message.id,
-                                            contextMessageId: submission.contextMessageId,
-                                            flowToken: submission.flowToken,
-                                            responseData: parsedResponse || {},
-                                            submittedAt: messageTimestamp.toISOString(),
-                                        }).catch((cmpErr) => {
-                                            console.error('[API Webhook Campaign Flow] Failed to link submission:', cmpErr);
-                                        });
                                         try {
                                             await sendFlowSubmissionEmail(submission);
                                         } catch (emailError) {
@@ -803,23 +750,7 @@ async function handleWebhookPost(req, res, pathToken = null) {
                             console.warn('[API Webhook POST] Message push delivery warning:', pushErr?.message || pushErr);
                         });
 
-                        if (message.type === 'button' || (message.type === 'interactive' && message.interactive?.type !== 'nfm_reply') || message.type === 'text') {
-                            void handleCampaignInboundEvent({
-                                userId: businessOwnerId,
-                                contactId: existingContact.id,
-                                contactName: existingContact.customName || existingContact.whatsappName || null,
-                                messageId: message.id,
-                                contextMessageId: message.context?.id ? String(message.context.id) : null,
-                                messageType: message.type === 'button' || message.interactive?.button_reply || message.interactive?.list_reply ? 'button' : 'text',
-                                buttonText: message.button?.text || message.interactive?.button_reply?.title || message.interactive?.list_reply?.title || null,
-                                buttonPayload: message.button?.payload || null,
-                                buttonId: message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || null,
-                                text: message.type === 'text' ? (message.text?.body || '') : null,
-                                timestamp: messageTimestamp.toISOString(),
-                            }).catch((cmpErr) => {
-                                console.error('[API Webhook Campaign Inbound] Error:', cmpErr);
-                            });
-                        }
+
                     } catch (err) {
                         console.error('[API Webhook POST] Error upserting message:', err);
                     }

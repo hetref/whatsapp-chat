@@ -35,7 +35,8 @@ test('shouldAdvanceOutcome allows changing mind from NOT_INTERESTED to INTERESTE
 test('generateCampaignFlowToken and parseCampaignFlowToken round-trip recipient UUID', () => {
     const recipientId = '123e4567-e89b-12d3-a456-426614174000';
     const token = generateCampaignFlowToken(recipientId);
-    assert.match(token, /^cmp_123e4567-e89b-12d3-a456-426614174000_[0-9a-f]{8}$/);
+    assert.match(token, /^cmp_123e4567-e89b-12d3-a456-426614174000_[0-9a-f]{32}$/);
+    assert.deepEqual(parseCampaignFlowToken('cmp_' + recipientId + '_0123abcd'), { recipientId });
     assert.deepEqual(parseCampaignFlowToken(token), { recipientId });
     assert.equal(parseCampaignFlowToken('flow_123456_170000000'), null);
     assert.equal(parseCampaignFlowToken('unused'), null);

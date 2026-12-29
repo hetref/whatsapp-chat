@@ -68,7 +68,9 @@ app.all('/api/auth/*', toNodeHandler(auth));
 
 // Razorpay signature verification requires the untouched raw body.
 app.use('/api/razorpay/webhook', express.raw({ type: 'application/json' }), razorpayWebhookRouter);
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '2mb', verify(req, _res, raw) {
+    if (req.originalUrl.startsWith('/api/webhook')) req.webhookBytes = raw;
+} }));
 
 app.use('/api/webhook', webhookRouter);
 app.use('/api/flow-endpoint', flowEndpointRouter);

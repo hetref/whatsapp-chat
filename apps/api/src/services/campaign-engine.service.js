@@ -1,16 +1,15 @@
 import crypto from 'node:crypto';
 import { prisma } from '@repo/db';
-import {
-    sendFlowAndPersist,
-    sendTemplateAndPersist,
-    sendTextAndPersist,
-} from './whatsapp-sender.service.js';
+import { normalizeButton } from '@repo/db/campaign';
 import { publishRealtimeCampaignUpdate } from './realtime.service.js';
 import { notifyUserOnEvent } from './push.service.js';
 
 export const DELIVERY_RANK = {
     SKIPPED: 0,
     PENDING: 0,
+    ACCEPTED: 1,
+    HELD: 1,
+    UNCONFIRMED: 1,
     SENDING: 1,
     SENT: 2,
     DELIVERED: 3,
@@ -37,6 +36,7 @@ export function shouldAdvanceDeliveryStatus(currentStatus, nextStatus) {
     if ((curr === 'DELIVERED' || curr === 'READ') && next === 'FAILED') return false;
     if (curr === 'READ' && (next === 'SENT' || next === 'DELIVERED')) return false;
     if (curr === 'DELIVERED' && next === 'SENT') return false;
+    if (curr === 'FAILED' && ['DELIVERED', 'READ'].includes(next)) return true;
     if (curr === next) return false;
     return DELIVERY_RANK[next] > (DELIVERY_RANK[curr] ?? 0);
 }
@@ -49,7 +49,7 @@ export function shouldAdvanceOutcome(currentOutcome, nextOutcome) {
 }
 
 export function generateCampaignFlowToken(recipientId) {
-    const nonce = crypto.randomBytes(4).toString('hex');
+    const nonce = crypto.randomBytes(16).toString('hex');
     return `cmp_${recipientId}_${nonce}`;
 }
 
@@ -67,9 +67,12 @@ export function interpolateCampaignText(template, variables = {}, customFields =
     const input = String(template ?? '');
     if (!input) return '';
 
-    const bodyVars = variables && typeof variables === 'object'
-        ? (variables.body && typeof variables.body === 'object' ? variables.body : variables)
-        : {};
+    const bodyVars =
+        variables && typeof variables === 'object'
+            ? variables.body && typeof variables.body === 'object'
+                ? variables.body
+                : variables
+            : {};
     const fields = customFields && typeof customFields === 'object' ? customFields : {};
 
     return input.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (match, rawKey) => {
@@ -79,7 +82,12 @@ export function interpolateCampaignText(template, variables = {}, customFields =
         }
         const lowerKey = key.toLowerCase();
         const foundFieldKey = Object.keys(fields).find((k) => k.toLowerCase() === lowerKey);
-        if (foundFieldKey && fields[foundFieldKey] !== undefined && fields[foundFieldKey] !== null && String(fields[foundFieldKey]).trim() !== '') {
+        if (
+            foundFieldKey &&
+            fields[foundFieldKey] !== undefined &&
+            fields[foundFieldKey] !== null &&
+            String(fields[foundFieldKey]).trim() !== ''
+        ) {
             return String(fields[foundFieldKey]);
         }
         return match;
@@ -105,26 +113,30 @@ export function matchCampaignRule(rules, inbound) {
         .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
 
     const isButton = inbound.kind === 'button';
-    const buttonText = String(inbound.buttonText || '').trim().toLowerCase();
-    const buttonPayload = String(inbound.buttonPayload || '').trim().toLowerCase();
-    const buttonId = String(inbound.buttonId || '').trim().toLowerCase();
-    const messageText = String(inbound.text || '').trim().toLowerCase();
+    const buttonText = String(inbound.buttonText || '')
+        .trim()
+        .toLowerCase();
+    const buttonPayload = String(inbound.buttonPayload || '')
+        .trim()
+        .toLowerCase();
+    const buttonId = String(inbound.buttonId || '')
+        .trim()
+        .toLowerCase();
+    const messageText = String(inbound.text || '')
+        .trim()
+        .toLowerCase();
 
     for (const rule of sorted) {
         const type = String(rule.triggerType || '').toUpperCase();
         const values = splitTriggerValues(rule.triggerValue);
 
         if (type === 'BUTTON_CLICK' && isButton) {
-            if (values.length === 0) return rule;
-            const hit = values.some(
-                (val) =>
-                    val === buttonText ||
-                    val === buttonPayload ||
-                    val === buttonId ||
-                    (buttonText && buttonText.includes(val))
+            const labels = [buttonText, buttonPayload, buttonId].map(normalizeButton).filter(Boolean);
+            const negative = labels.find((v) =>
+                ['not interested', 'not now', 'no', 'stop', 'unsubscribe'].includes(v),
             );
-            if (hit) return rule;
-        } else if (type === 'KEYWORD') {
+            if (values.map(normalizeButton).includes(negative || labels[0])) return rule;
+        } else if (type === 'KEYWORD' && !isButton) {
             const haystack = isButton ? `${buttonText} ${buttonPayload}`.trim() : messageText;
             if (haystack && values.length > 0 && values.some((kw) => haystack.includes(kw))) {
                 return rule;
@@ -151,14 +163,16 @@ export async function recordCampaignEvent({
 }) {
     if (dedupeKey) {
         const result = await prisma.campaignEvent.createMany({
-            data: [{
-                campaignId,
-                recipientId,
-                eventType,
-                dedupeKey,
-                payload,
-                occurredAt,
-            }],
+            data: [
+                {
+                    campaignId,
+                    recipientId,
+                    eventType,
+                    dedupeKey,
+                    payload,
+                    occurredAt,
+                },
+            ],
             skipDuplicates: true,
         });
         return result.count > 0;
@@ -220,10 +234,7 @@ export async function dispatchCampaignWebhook({ campaign, recipient, eventType, 
         'X-WaChat-Event': eventType,
     };
     if (campaign.webhookSecret) {
-        const signature = crypto
-            .createHmac('sha256', campaign.webhookSecret)
-            .update(rawBody)
-            .digest('hex');
+        const signature = crypto.createHmac('sha256', campaign.webhookSecret).update(rawBody).digest('hex');
         headers['X-WaChat-Signature'] = `sha256=${signature}`;
     }
 
@@ -292,345 +303,160 @@ async function sendCampaignPushAlert({ campaign, recipient, title, body, eventTy
 export async function handleCampaignStatusEvent({
     messageId,
     status,
-    timestamp = null,
-    errorMessage = null,
+    timestamp,
+    errorMessage,
+    errorCode,
+    senderId,
+    attemptId,
 }) {
-    if (!messageId || !status) return null;
-    const normalized = String(status).toUpperCase();
-    const statusDate = timestamp ? new Date(timestamp) : new Date();
-
-    const recipient = await prisma.campaignRecipient.findFirst({
-        where: {
-            OR: [
-                { outboundMessageId: String(messageId) },
-                { flowMessageId: String(messageId) },
-            ],
-        },
-        select: {
-            id: true,
-            campaignId: true,
-            outboundMessageId: true,
-            flowMessageId: true,
-            deliveryStatus: true,
-            deliveredAt: true,
-            readAt: true,
-            sentAt: true,
-        },
-    });
-
-    if (!recipient) return null;
-
-    const isFlowMessage = recipient.flowMessageId === String(messageId);
-    const dedupeKey = `status:${messageId}:${normalized}`;
-    const eventType = isFlowMessage ? `FLOW_${normalized}` : normalized;
-
-    await recordCampaignEvent({
-        campaignId: recipient.campaignId,
-        recipientId: recipient.id,
-        eventType,
-        dedupeKey,
-        payload: {
-            messageId: String(messageId),
-            status: normalized,
-            isFlowMessage,
-            ...(errorMessage ? { errorMessage } : {}),
-        },
-        occurredAt: statusDate,
-    });
-
-    if (!isFlowMessage && shouldAdvanceDeliveryStatus(recipient.deliveryStatus, normalized)) {
-        const data = { deliveryStatus: normalized };
-        if (normalized === 'SENT' && !recipient.sentAt) data.sentAt = statusDate;
-        if (normalized === 'DELIVERED') {
-            if (!recipient.deliveredAt) data.deliveredAt = statusDate;
-            if (!recipient.sentAt) data.sentAt = statusDate;
-        }
-        if (normalized === 'READ') {
-            if (!recipient.readAt) data.readAt = statusDate;
-            if (!recipient.deliveredAt) data.deliveredAt = statusDate;
-            if (!recipient.sentAt) data.sentAt = statusDate;
-        }
-        if (normalized === 'FAILED') {
-            data.failedAt = statusDate;
-            data.errorMessage = errorMessage || 'Message delivery failed';
-        }
-
-        await prisma.campaignRecipient.update({
-            where: { id: recipient.id },
-            data,
-        });
-    }
-
-    await publishRealtimeCampaignUpdate({
-        campaignId: recipient.campaignId,
-        eventType,
-        recipientId: recipient.id,
-        deliveryStatus: isFlowMessage ? null : normalized,
-        timestamp: statusDate.toISOString(),
-    }).catch(() => {});
-
-    return { campaignId: recipient.campaignId, recipientId: recipient.id, status: normalized };
-}
-
-/**
- * Matches an incoming message to its CampaignRecipient using exact `context.id` first,
- * then falling back to the most recent active campaign recipient for this contact.
- */
-async function findRecipientForInbound({ userId, contactId, contextMessageId }) {
-    const campaignInclude = {
-        campaign: {
-            include: {
-                rules: {
-                    where: { isActive: true },
-                    orderBy: { priority: 'asc' },
-                },
-            },
-        },
-    };
-
-    if (contextMessageId) {
-        const exact = await prisma.campaignRecipient.findFirst({
-            where: {
-                OR: [
-                    { outboundMessageId: String(contextMessageId) },
-                    { flowMessageId: String(contextMessageId) },
-                ],
-                campaign: { userId },
-            },
-            include: campaignInclude,
-        });
-        if (exact) return exact;
-    }
-
-    if (!contactId) return null;
-
-    const cutoff = new Date(Date.now() - MATCH_WINDOW_MS);
-    return prisma.campaignRecipient.findFirst({
-        where: {
-            contactId,
-            sentAt: { gte: cutoff },
-            deliveryStatus: { in: ['SENT', 'DELIVERED', 'READ'] },
-            campaign: { userId },
-        },
-        orderBy: { sentAt: 'desc' },
-        include: campaignInclude,
-    });
-}
-
-async function executeCampaignRuleAction({ campaign, recipient, rule, contactName }) {
-    const actionType = String(rule.actionType || 'NO_ACTION').toUpperCase();
-    const config = rule.actionConfig && typeof rule.actionConfig === 'object' ? rule.actionConfig : {};
-    const actionDedupeKey = `action:${recipient.id}:${rule.id}`;
-
-    // Idempotency guard: if this rule action already ran for this recipient, skip re-sending
-    const existingAction = await prisma.campaignEvent.findUnique({
-        where: { dedupeKey: actionDedupeKey },
-        select: { id: true },
-    });
-    if (existingAction) {
-        return { skipped: true, reason: 'already_executed' };
-    }
-
-    if (actionType === 'NO_ACTION') {
-        return { skipped: false, actionType };
-    }
-
-    if (actionType === 'SEND_FLOW') {
-        const rawFlowId = config.metaFlowId || config.flowId;
-        if (!rawFlowId) {
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'FLOW_FAILED',
-                payload: { ruleId: rule.id, error: 'Missing flowId in rule actionConfig' },
-            });
-            return { skipped: false, actionType, error: 'Missing flowId' };
-        }
-
-        // Resolve Meta Flow ID if internal UUID was stored
-        let metaFlowId = String(rawFlowId);
-        let flowName = config.flowName || null;
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(metaFlowId)) {
-            const dbFlow = await prisma.whatsAppFlow.findFirst({
-                where: { id: metaFlowId, userId: campaign.userId },
-                select: { metaFlowId: true, name: true },
-            });
-            if (dbFlow?.metaFlowId) {
-                metaFlowId = dbFlow.metaFlowId;
-                flowName = flowName || dbFlow.name;
-            } else {
-                await recordCampaignEvent({
-                    campaignId: campaign.id,
-                    recipientId: recipient.id,
-                    eventType: 'FLOW_FAILED',
-                    payload: { ruleId: rule.id, error: 'Flow is not published on Meta yet' },
+    const next = String(status).toUpperCase();
+    if (!messageId || !['SENT', 'DELIVERED', 'READ', 'FAILED'].includes(next)) return null;
+    const at = new Date(timestamp || Date.now());
+    const result = await prisma.$transaction(
+        async (db) => {
+            let attempt = await db.campaignAttempt.findUnique({ where: { providerId: messageId } });
+            // A signed receipt can resolve a lost HTTP response. Never infer this from the phone alone.
+            if (!attempt && senderId && /^[0-9a-f-]{36}$/i.test(attemptId || '')) {
+                const pending = await db.campaignAttempt.findFirst({
+                    where: {
+                        id: attemptId,
+                        senderId,
+                        providerId: null,
+                        state: { in: ['SENDING', 'UNCONFIRMED'] },
+                    },
+                    include: { recipient: { include: { campaign: true } } },
                 });
-                return { skipped: false, actionType, error: 'Flow not published on Meta' };
+                if (pending) {
+                    const { recipient } = pending;
+                    const contact = await db.contact.findUnique({
+                        where: {
+                            contacts_user_id_phone_number_key: {
+                                userId: recipient.campaign.userId,
+                                phoneNumber: recipient.phoneNumber,
+                            },
+                        },
+                    });
+                    attempt = await db.campaignAttempt.update({
+                        where: { id: attemptId },
+                        data: { providerId: messageId },
+                    });
+                    await db.campaignRecipient.update({
+                        where: { id: recipient.id },
+                        data:
+                            pending.kind === 'FLOW'
+                                ? { flowMessageId: messageId }
+                                : {
+                                      outboundMessageId: messageId,
+                                      contactId: contact?.id,
+                                      acceptedAt: recipient.acceptedAt || at,
+                                  },
+                    });
+                }
             }
-        }
-
-        const flowToken = recipient.flowToken || generateCampaignFlowToken(recipient.id);
-        const bodyText = interpolateCampaignText(
-            config.bodyText || 'Please complete the quick enquiry form below:',
-            recipient.variables,
-            recipient.customFields
-        );
-        const headerText = config.headerText
-            ? interpolateCampaignText(config.headerText, recipient.variables, recipient.customFields)
-            : null;
-        const footerText = config.footerText
-            ? interpolateCampaignText(config.footerText, recipient.variables, recipient.customFields)
-            : null;
-
-        try {
-            const sent = await sendFlowAndPersist({
-                userId: campaign.userId,
-                to: recipient.phoneNumber,
-                contactName: contactName || recipient.contactName,
-                flowId: metaFlowId,
-                flowName: flowName || `Campaign Flow`,
-                flowCta: config.flowCta || 'Open Form',
-                headerText,
-                bodyText,
-                footerText,
-                screen: config.screen || null,
-                flowToken,
-                extraMediaData: {
-                    campaign_id: campaign.id,
-                    campaign_recipient_id: recipient.id,
-                },
+            if (attempt && senderId && attempt.senderId !== senderId) return null;
+            const target = attempt
+                ? { id: attempt.recipientId }
+                : { OR: [{ outboundMessageId: messageId }, { flowMessageId: messageId }] };
+            const row = await db.campaignRecipient.findFirst({ where: target, include: { campaign: true } });
+            if (!row || (senderId && row.campaign.senderId && row.campaign.senderId !== senderId)) return null;
+            const flow = attempt?.kind === 'FLOW' || row.flowMessageId === messageId;
+            const eventType = (flow ? 'FLOW_' : '') + next;
+            const key = { campaignId: row.campaignId, recipientId: row.id, eventType };
+            const added = await db.campaignEvent.createMany({
+                data: [
+                    {
+                        ...key,
+                        dedupeKey: 'status:' + messageId + ':' + next,
+                        payload: { messageId, errorCode: errorCode || null, errorMessage: errorMessage || null },
+                        occurredAt: at,
+                    },
+                ],
+                skipDuplicates: true,
             });
-
-            const nextOutcome = shouldAdvanceOutcome(recipient.outcome, 'FLOW_SENT')
-                ? 'FLOW_SENT'
-                : recipient.outcome;
-
-            await prisma.campaignRecipient.update({
-                where: { id: recipient.id },
-                data: {
-                    flowMessageId: sent.messageId,
-                    flowToken,
-                    flowSentAt: sent.timestamp,
-                    outcome: nextOutcome,
-                },
-            });
-
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'FLOW_SENT',
-                dedupeKey: actionDedupeKey,
-                payload: {
-                    ruleId: rule.id,
-                    metaFlowId,
-                    flowToken,
-                    messageId: sent.messageId,
-                },
-                occurredAt: sent.timestamp,
-            });
-
-            await publishRealtimeCampaignUpdate({
-                campaignId: campaign.id,
-                eventType: 'FLOW_SENT',
-                recipientId: recipient.id,
-                outcome: nextOutcome,
-                timestamp: sent.timestamp.toISOString(),
-            }).catch(() => {});
-
-            return { skipped: false, actionType, messageId: sent.messageId, flowToken };
-        } catch (err) {
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'FLOW_FAILED',
-                payload: { ruleId: rule.id, metaFlowId, error: err?.message || String(err) },
-            });
-            return { skipped: false, actionType, error: err?.message || String(err) };
-        }
-    }
-
-    if (actionType === 'SEND_TEXT') {
-        const text = interpolateCampaignText(config.text || '', recipient.variables, recipient.customFields);
-        if (!text.trim()) return { skipped: true, reason: 'empty_text' };
-        try {
-            const sent = await sendTextAndPersist({
-                userId: campaign.userId,
-                to: recipient.phoneNumber,
-                contactName: contactName || recipient.contactName,
-                text,
-                extraMediaData: {
-                    campaign_id: campaign.id,
-                    campaign_recipient_id: recipient.id,
-                },
-            });
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'ACTION_SENT',
-                dedupeKey: actionDedupeKey,
-                payload: { ruleId: rule.id, actionType: 'SEND_TEXT', messageId: sent.messageId, text },
-                occurredAt: sent.timestamp,
-            });
-            return { skipped: false, actionType, messageId: sent.messageId };
-        } catch (err) {
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'ACTION_FAILED',
-                payload: { ruleId: rule.id, actionType: 'SEND_TEXT', error: err?.message || String(err) },
-            });
-            return { skipped: false, actionType, error: err?.message || String(err) };
-        }
-    }
-
-    if (actionType === 'SEND_TEMPLATE' && config.templateName && config.templateData) {
-        try {
-            const sent = await sendTemplateAndPersist({
-                userId: campaign.userId,
-                to: recipient.phoneNumber,
-                contactName: contactName || recipient.contactName,
-                templateName: config.templateName,
-                language: config.templateLanguage || config.templateData?.language || 'en_US',
-                templateData: config.templateData,
-                variables: config.variables || recipient.variables || { header: {}, body: {}, footer: {} },
-                mediaUrl: config.mediaUrl || null,
-                mediaId: config.mediaId || null,
-                extraMediaData: {
-                    campaign_id: campaign.id,
-                    campaign_recipient_id: recipient.id,
-                },
-            });
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'ACTION_SENT',
-                dedupeKey: actionDedupeKey,
-                payload: { ruleId: rule.id, actionType: 'SEND_TEMPLATE', messageId: sent.messageId, templateName: config.templateName },
-                occurredAt: sent.timestamp,
-            });
-            return { skipped: false, actionType, messageId: sent.messageId };
-        } catch (err) {
-            await recordCampaignEvent({
-                campaignId: campaign.id,
-                recipientId: recipient.id,
-                eventType: 'ACTION_FAILED',
-                payload: { ruleId: rule.id, actionType: 'SEND_TEMPLATE', error: err?.message || String(err) },
-            });
-            return { skipped: false, actionType, error: err?.message || String(err) };
-        }
-    }
-
-    return { skipped: true, reason: 'unsupported_action' };
+            if (!added.count) return { ...key, duplicate: true };
+            const current = flow ? row.flowStatus : row.deliveryStatus;
+            if (!shouldAdvanceDeliveryStatus(current, next)) return key;
+            if (attempt)
+                await db.campaignAttempt.update({
+                    where: { id: attempt.id },
+                    data: { state: next, code: errorCode || null, detail: errorMessage || null },
+                });
+            if ((flow ? row.flowMessageId : row.outboundMessageId) !== messageId) return key;
+            const data = flow ? { flowStatus: next } : { deliveryStatus: next };
+            if (flow && next !== 'FAILED') {
+                data.flowSentAt = row.flowSentAt || at;
+                if (row.outcome === 'INTERESTED') data.outcome = 'FLOW_SENT';
+            }
+            if (!flow) {
+                if (next === 'FAILED')
+                    Object.assign(data, {
+                        errorMessage: errorMessage || 'Delivery failed',
+                        errorCode: errorCode || null,
+                        failedAt: at,
+                    });
+                else {
+                    Object.assign(data, {
+                        sentAt: row.sentAt || at,
+                        errorCode: null,
+                        errorMessage: null,
+                        failedAt: null,
+                    });
+                    if (next === 'READ' || next === 'DELIVERED') data.deliveredAt = row.deliveredAt || at;
+                    if (next === 'READ') data.readAt = at;
+                }
+            }
+            await db.campaignRecipient.update({ where: { id: row.id }, data });
+            if (next === 'FAILED')
+                await db.campaign.updateMany({
+                    where: { id: row.campaignId, status: 'SENDING' },
+                    data: {
+                        status: 'PAUSED',
+                        pauseReason: 'Delivery failure. Review the affected number and sender health.',
+                        pausedAt: new Date(),
+                    },
+                });
+            return { ...key, deliveryStatus: flow ? null : next };
+        },
+        { isolationLevel: 'Serializable' },
+    );
+    if (result && !result.duplicate)
+        await publishRealtimeCampaignUpdate({ ...result, timestamp: at.toISOString() }).catch(() => {});
+    return result;
 }
 
-/**
- * Processes an inbound WhatsApp message (button click, interactive reply, or free text)
- * for campaign tracking and automated rule execution.
- */
+export async function suppressPhone(userId, phone, reason) {
+    await prisma.$transaction(async (db) => {
+        await db.campaignSuppression.upsert({
+            where: { userId_phone: { userId, phone } },
+            create: { userId, phone, reason },
+            update: { reason },
+        });
+        const where = { campaign: { userId }, phoneNumber: phone };
+        const affected = await db.campaignRecipient.findMany({ where, select: { id: true, campaignId: true } });
+        await db.campaignRecipient.updateMany({
+            where: { ...where, deliveryStatus: 'PENDING' },
+            data: { deliveryStatus: 'SKIPPED', errorMessage: reason },
+        });
+        await db.campaignRecipient.updateMany({
+            where: { ...where, flowStatus: 'QUEUED' },
+            data: { flowStatus: 'SKIPPED', flowDueAt: null },
+        });
+        await db.campaignEvent.createMany({
+            data: affected.map((r) => ({
+                recipientId: r.id,
+                campaignId: r.campaignId,
+                eventType: 'OPTED_OUT',
+                payload: { reason },
+                dedupeKey: 'optout:' + r.id,
+            })),
+            skipDuplicates: true,
+        });
+    });
+}
+
 export async function handleCampaignInboundEvent({
     userId,
     contactId,
-    contactName = null,
     messageId,
     contextMessageId = null,
     messageType,
@@ -640,143 +466,127 @@ export async function handleCampaignInboundEvent({
     text = null,
     timestamp = null,
 }) {
-    if (!userId || !messageId) return null;
-
-    const isButton = messageType === 'button' || Boolean(buttonText || buttonPayload || buttonId);
-    const occurredAt = timestamp ? new Date(timestamp) : new Date();
-
-    const recipient = await findRecipientForInbound({
-        userId,
-        contactId,
-        contextMessageId,
-    });
-    if (!recipient) return null;
-
-    const { campaign } = recipient;
-    const inbound = {
-        kind: isButton ? 'button' : 'text',
-        buttonText,
-        buttonPayload,
-        buttonId,
-        text,
-    };
-
-    const rawEventType = isButton ? 'BUTTON_CLICKED' : 'TEXT_REPLIED';
-    const inserted = await recordCampaignEvent({
-        campaignId: campaign.id,
-        recipientId: recipient.id,
-        eventType: rawEventType,
-        dedupeKey: `inbound:${messageId}`,
-        payload: {
-            messageId,
-            contextMessageId,
-            ...(isButton ? { buttonText, buttonPayload, buttonId } : { text }),
-        },
-        occurredAt,
-    });
-    if (!inserted) {
-        return { campaignId: campaign.id, recipientId: recipient.id, duplicate: true };
-    }
-
-    const matchedRule = matchCampaignRule(campaign.rules, inbound);
-
-    const updateData = {};
-    if (!recipient.firstReplyAt) updateData.firstReplyAt = occurredAt;
-
-    if (isButton) {
-        const displayBtn = buttonText || buttonPayload || buttonId || 'Button';
-        updateData.clickedButton = displayBtn;
-        updateData.buttonClickedAt = occurredAt;
-    } else if (text) {
-        updateData.lastReplyText = String(text).slice(0, 1000);
-    }
-
-    // Determine outcome progression (never downgrade!)
-    const candidateOutcome = matchedRule?.outcomeLabel || (isButton ? 'INTERESTED' : 'REPLIED_OTHER');
-    if (shouldAdvanceOutcome(recipient.outcome, candidateOutcome)) {
-        updateData.outcome = candidateOutcome;
-    }
-    if (matchedRule) {
-        updateData.matchedRuleId = matchedRule.id;
-    }
-
-    const updatedRecipient = await prisma.campaignRecipient.update({
-        where: { id: recipient.id },
-        data: updateData,
-    });
-
-    await publishRealtimeCampaignUpdate({
-        campaignId: campaign.id,
-        eventType: rawEventType,
-        recipientId: recipient.id,
-        outcome: updatedRecipient.outcome,
-        timestamp: occurredAt.toISOString(),
-    }).catch(() => {});
-
-    // Notify on high-intent interest button click
-    if (isButton && matchedRule?.outcomeLabel === 'INTERESTED') {
-        void sendCampaignPushAlert({
-            campaign,
-            recipient: updatedRecipient,
-            title: `Interested lead · ${campaign.name}`,
-            body: `${contactName || recipient.contactName || recipient.phoneNumber} tapped "${buttonText || buttonPayload}"`,
-            eventType: 'INTERESTED',
-        });
-    }
-
-    let actionResult = null;
-    if (matchedRule) {
-        await recordCampaignEvent({
-            campaignId: campaign.id,
-            recipientId: recipient.id,
-            eventType: 'RULE_MATCHED',
-            dedupeKey: `rule:${messageId}:${matchedRule.id}`,
-            payload: {
-                ruleId: matchedRule.id,
-                ruleName: matchedRule.name,
-                triggerType: matchedRule.triggerType,
-                actionType: matchedRule.actionType,
-                outcomeLabel: matchedRule.outcomeLabel,
-            },
-            occurredAt,
-        });
-
-        actionResult = await executeCampaignRuleAction({
-            campaign,
-            recipient: updatedRecipient,
-            rule: matchedRule,
-            contactName,
-        });
-    }
-
-    void dispatchCampaignWebhook({
-        campaign,
-        recipient: updatedRecipient,
-        eventType: isButton ? 'campaign.button_clicked' : 'campaign.text_replied',
-        data: {
-            buttonText,
-            buttonPayload,
-            buttonId,
-            text,
-            matchedRule: matchedRule
-                ? {
-                    id: matchedRule.id,
-                    name: matchedRule.name,
-                    outcomeLabel: matchedRule.outcomeLabel,
-                    actionType: matchedRule.actionType,
+    if (!userId || !messageId || !contactId) return null;
+    const contact = await prisma.contact.findFirst({ where: { id: contactId, userId } });
+    if (!contact) return null;
+    const isButton = messageType === 'button';
+    const at = new Date(timestamp || Date.now());
+    const labels = (isButton ? [buttonText, buttonPayload, buttonId] : [text])
+        .map(normalizeButton)
+        .filter(Boolean);
+    const stop = labels.some((x) =>
+        /^(stop|stop all|stop messages|unsubscribe|opt out|remove me|do not contact me)$/.test(x),
+    );
+    if (stop) await suppressPhone(userId, contact.phoneNumber, 'Recipient opt-out');
+    const result = await prisma.$transaction(
+        async (db) => {
+            const recipient = await db.campaignRecipient.findFirst({
+                where: {
+                    campaign: { userId },
+                    phoneNumber: contact.phoneNumber,
+                    ...(contextMessageId
+                        ? { OR: [{ outboundMessageId: contextMessageId }, { flowMessageId: contextMessageId }] }
+                        : {
+                              OR: [
+                                  { sentAt: { gte: new Date(at.getTime() - MATCH_WINDOW_MS) } },
+                                  { acceptedAt: { gte: new Date(at.getTime() - MATCH_WINDOW_MS) } },
+                              ],
+                          }),
+                },
+                include: {
+                    campaign: { include: { rules: { where: { isActive: true }, orderBy: { priority: 'asc' } } } },
+                },
+                orderBy: [{ acceptedAt: { sort: 'desc', nulls: 'last' } }, { sentAt: 'desc' }],
+            });
+            if (!recipient) return null;
+            const { campaign } = recipient;
+            const ids = { campaignId: campaign.id, recipientId: recipient.id };
+            const eventType = isButton ? 'BUTTON_CLICKED' : 'TEXT_REPLIED';
+            const inserted = await db.campaignEvent.createMany({
+                data: [
+                    {
+                        ...ids,
+                        eventType,
+                        dedupeKey: 'inbound:' + messageId,
+                        payload: {
+                            messageId,
+                            contextMessageId,
+                            attribution: contextMessageId ? 'exact' : 'inferred',
+                            buttonText,
+                            buttonPayload,
+                            buttonId,
+                            text,
+                        },
+                        occurredAt: at,
+                    },
+                ],
+                skipDuplicates: true,
+            });
+            if (!inserted.count) return { ...ids, duplicate: true };
+            const negative = stop || labels.some((v) => ['not interested', 'not now', 'no'].includes(v));
+            const exact = Boolean(contextMessageId && contextMessageId === recipient.outboundMessageId);
+            const positive = isButton && exact && !negative && labels[0] === 'interested';
+            const rule = matchCampaignRule(campaign.rules, {
+                kind: isButton ? 'button' : 'text',
+                buttonText,
+                buttonPayload,
+                buttonId,
+                text,
+            });
+            const decision = negative ? 'NOT_INTERESTED' : positive ? 'INTERESTED' : null;
+            const fresh =
+                !recipient.decisionAt || at > recipient.decisionAt || (negative && +at === +recipient.decisionAt);
+            const data = { firstReplyAt: recipient.firstReplyAt || at };
+            if (isButton && fresh)
+                Object.assign(data, {
+                    clickedButton: buttonText || buttonPayload || buttonId,
+                    buttonClickedAt: at,
+                });
+            if (text) data.lastReplyText = String(text).slice(0, 1000);
+            if (recipient.outcome === 'NO_REPLY') data.outcome = 'REPLIED_OTHER';
+            let action = 'TRACK_ONLY';
+            if (decision && fresh) {
+                Object.assign(data, { decision, decisionAt: at });
+                if (!recipient.flowSubmittedAt && !recipient.flowSentAt) data.outcome = decision;
+                if (rule && (!recipient.flowMessageId || positive)) data.matchedRuleId = rule.id;
+                if (negative && recipient.flowStatus === 'QUEUED')
+                    Object.assign(data, { flowStatus: 'CANCELLED', flowDueAt: null });
+                if (
+                    positive &&
+                    rule?.actionType === 'SEND_FLOW' &&
+                    rule.outcomeLabel === 'INTERESTED' &&
+                    !recipient.flowMessageId &&
+                    !recipient.flowSubmittedAt &&
+                    (!recipient.flowStatus || recipient.flowStatus === 'CANCELLED') &&
+                    recipient.evidence &&
+                    !(await db.campaignSuppression.findUnique({
+                        where: { userId_phone: { userId, phone: recipient.phoneNumber } },
+                    }))
+                ) {
+                    action = 'FLOW_QUEUED';
+                    Object.assign(data, {
+                        flowStatus: 'QUEUED',
+                        flowDueAt: new Date(),
+                        flowToken: generateCampaignFlowToken(recipient.id),
+                    });
                 }
-                : null,
-            actionResult,
+            }
+            const updated = await db.campaignRecipient.update({ where: { id: recipient.id }, data });
+            await db.campaignEvent.create({
+                data: {
+                    ...ids,
+                    eventType: action,
+                    payload: { messageId, decision, ruleId: rule?.id || null, exact, fresh },
+                    occurredAt: at,
+                },
+            });
+            return { ...ids, eventType, outcome: updated.outcome, action };
         },
-    });
-
-    return {
-        campaignId: campaign.id,
-        recipientId: recipient.id,
-        matchedRuleId: matchedRule?.id || null,
-        outcome: updatedRecipient.outcome,
-        actionResult,
-    };
+        { isolationLevel: 'Serializable' },
+    );
+    if (result && !result.duplicate)
+        await publishRealtimeCampaignUpdate({ ...result, timestamp: at.toISOString() }).catch(() => {});
+    return result;
 }
 
 /**
@@ -799,71 +609,44 @@ export async function handleCampaignFlowSubmission({
 
     let recipient = null;
 
-    // 1. Exact match by flowToken
-    if (flowToken) {
-        recipient = await prisma.campaignRecipient.findFirst({
-            where: { flowToken: String(flowToken), campaign: { userId } },
-            include: { campaign: true },
-        });
-    }
-
-    // 2. Match by embedded recipient ID inside cmp_<uuid>_<nonce>
-    if (!recipient && flowToken) {
-        const parsed = parseCampaignFlowToken(flowToken);
-        if (parsed?.recipientId) {
-            recipient = await prisma.campaignRecipient.findFirst({
-                where: { id: parsed.recipientId, campaign: { userId } },
-                include: { campaign: true },
-            });
-        }
-    }
-
-    // 3. Exact match by context.id -> flowMessageId
-    if (!recipient && contextMessageId) {
-        recipient = await prisma.campaignRecipient.findFirst({
-            where: { flowMessageId: String(contextMessageId), campaign: { userId } },
-            include: { campaign: true },
-        });
-    }
-
-    // 4. Fallback: latest FLOW_SENT / INTERESTED recipient for this contact within 30 days
-    if (!recipient && contactId) {
-        const cutoff = new Date(Date.now() - MATCH_WINDOW_MS);
-        recipient = await prisma.campaignRecipient.findFirst({
-            where: {
-                contactId,
-                outcome: { in: ['FLOW_SENT', 'INTERESTED'] },
-                updatedAt: { gte: cutoff },
-                campaign: { userId },
-            },
-            orderBy: { updatedAt: 'desc' },
-            include: { campaign: true },
-        });
-    }
-
-    if (!recipient) return null;
-
-    const updatedRecipient = await prisma.campaignRecipient.update({
-        where: { id: recipient.id },
-        data: {
-            flowSubmissionId,
-            flowSubmittedAt: occurredAt,
-            outcome: 'FORM_SUBMITTED',
+    if (!contactId || (!flowToken && !contextMessageId)) return null;
+    recipient = await prisma.campaignRecipient.findFirst({
+        where: {
+            campaign: { userId },
+            contactId,
+            ...(flowToken ? { flowToken } : { flowMessageId: contextMessageId }),
         },
+        include: { campaign: true },
     });
+    if (!recipient || (contextMessageId && recipient.flowMessageId !== contextMessageId)) return null;
+    if (recipient.flowSubmissionId === flowSubmissionId) return { duplicate: true };
 
-    await recordCampaignEvent({
-        campaignId: recipient.campaignId,
-        recipientId: recipient.id,
-        eventType: 'FLOW_SUBMITTED',
-        dedupeKey: `flow_sub:${recipient.id}:${flowSubmissionId}`,
-        payload: {
-            flowSubmissionId,
-            messageId,
-            flowToken,
-            responseData,
-        },
-        occurredAt,
+    const updatedRecipient = await prisma.$transaction(async (db) => {
+        const updated = await db.campaignRecipient.update({
+            where: { id: recipient.id },
+            data: {
+                flowSubmissionId,
+                flowSubmittedAt: occurredAt,
+                outcome: 'FORM_SUBMITTED',
+            },
+        });
+
+        await db.campaignEvent.create({
+            data: {
+                campaignId: recipient.campaignId,
+                recipientId: recipient.id,
+                eventType: 'FLOW_SUBMITTED',
+                dedupeKey: `flow_sub:${recipient.id}:${flowSubmissionId}`,
+                payload: {
+                    flowSubmissionId,
+                    messageId,
+                    flowToken,
+                    responseData,
+                },
+                occurredAt,
+            },
+        });
+        return updated;
     });
 
     await publishRealtimeCampaignUpdate({
@@ -874,23 +657,25 @@ export async function handleCampaignFlowSubmission({
         timestamp: occurredAt.toISOString(),
     }).catch(() => {});
 
-    void sendCampaignPushAlert({
-        campaign: recipient.campaign,
-        recipient: updatedRecipient,
-        title: `New enquiry · ${recipient.campaign.name}`,
-        body: `${contactName || recipient.contactName || recipient.phoneNumber} completed the enquiry form!`,
-        eventType: 'FORM_SUBMITTED',
-    });
+    if (process.env.CAMPAIGN_LIVE_SEND === 'true')
+        void sendCampaignPushAlert({
+            campaign: recipient.campaign,
+            recipient: updatedRecipient,
+            title: `New enquiry · ${recipient.campaign.name}`,
+            body: `${contactName || recipient.contactName || recipient.phoneNumber} completed the enquiry form!`,
+            eventType: 'FORM_SUBMITTED',
+        });
 
-    void dispatchCampaignWebhook({
-        campaign: recipient.campaign,
-        recipient: updatedRecipient,
-        eventType: 'campaign.form_submitted',
-        data: {
-            flowSubmissionId,
-            responseData,
-        },
-    });
+    if (process.env.CAMPAIGN_LIVE_SEND === 'true')
+        void dispatchCampaignWebhook({
+            campaign: recipient.campaign,
+            recipient: updatedRecipient,
+            eventType: 'campaign.form_submitted',
+            data: {
+                flowSubmissionId,
+                responseData,
+            },
+        });
 
     return {
         campaignId: recipient.campaignId,

@@ -1,3 +1,4 @@
+import { reserveTemplateSlot } from '@repo/db/campaign-inbox';
 import { Router } from 'express';
 import multer from 'multer';
 import { randomUUID } from 'node:crypto';
@@ -436,6 +437,7 @@ async function resolveTemplateLocale({ templateName, preferredLang, accessToken,
 }
 
 async function sendTemplateMessage({
+    userId,
     to,
     templateName,
     language,
@@ -521,6 +523,8 @@ async function sendTemplateMessage({
         apiVersion,
     });
 
+    const restriction = await reserveTemplateSlot(userId, phoneNumberId, cleanPhoneNumber(to));
+    if (restriction) throw Object.assign(new Error(restriction), { statusCode: 429 });
     const candidateLocales = [initialLang, ...getCandidateLocales(initialLang)];
     const uniqueLocales = Array.from(new Set(candidateLocales));
 
@@ -1875,6 +1879,7 @@ router.post('/groups/:id/broadcast', async (req, res, next) => {
 
                 if (templateName && templateData) {
                     messageResponse = await sendTemplateMessage({
+                        userId,
                         to: cleanPhone,
                         templateName,
                         language: templateData.language || 'en_US',
@@ -2546,6 +2551,7 @@ router.post('/send-template', async (req, res, next) => {
         const contact = await getOrCreateContact(userId, to, contactName || null);
         const apiVersion = settings.apiVersion || 'v23.0';
         const response = await sendTemplateMessage({
+            userId,
             to: cleanPhoneNumber(to),
             templateName,
             language: templateData.language,

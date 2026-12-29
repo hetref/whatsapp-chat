@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { expandAudience, workbookAudience } from "@/lib/campaigns/audience";
+import { normalizeButton } from "@repo/db/campaign";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -22,7 +24,6 @@ import {
   Save,
   Search,
   Sparkles,
-  Trash2,
   Upload,
   Users,
   Webhook,
@@ -35,15 +36,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Toaster, toast } from "@/components/ui/toast";
 import { MediaPickerDialog } from "@/components/media-picker-dialog";
-import {
-  cleanClientPhone,
-  isValidClientPhone,
-  parseCsvText,
-  type CampaignOutcome,
-  type CampaignRuleActionType,
-  type CampaignRuleItem,
-  type CampaignRuleTriggerType,
-} from "@/lib/campaigns/types";
+import { cleanClientPhone, isValidClientPhone, parseCsvText, type CampaignRuleItem } from "@/lib/campaigns/types";
 
 interface TemplateComponent {
   type: string;
@@ -98,7 +91,7 @@ function replacePreviewVars(
   text: string,
   sectionMap: Record<string, string>,
   fallbacks: Record<string, string>,
-  sampleRow: AudienceRow | null
+  sampleRow: AudienceRow | null,
 ): string {
   return text.replace(/\{\{(\d+)\}\}/g, (_, key: string) => {
     const source = sectionMap[key];
@@ -141,6 +134,7 @@ export default function NewCampaignPage() {
 
   // Step 2: Audience & CSV Variable Mapping
   const [csvHeaders, setCsvHeaders] = useState<string[]>([]);
+  const [alternate, setAlternate] = useState("");
   const [phoneColumn, setPhoneColumn] = useState("");
   const [nameColumn, setNameColumn] = useState("");
   const [rawCsvRows, setRawCsvRows] = useState<Record<string, string>[]>([]);
@@ -156,15 +150,15 @@ export default function NewCampaignPage() {
   const [flows, setFlows] = useState<PublishedFlow[]>([]);
   const [rules, setRules] = useState<CampaignRuleItem[]>([]);
   const [followUpDelayHours, setFollowUpDelayHours] = useState(24);
-  const [pushAlertsEnabled, setPushAlertsEnabled] = useState(true);
-  const [emailAlertsEnabled, setEmailAlertsEnabled] = useState(true);
+  const [pushAlertsEnabled, setPushAlertsEnabled] = useState(false);
+  const [emailAlertsEnabled, setEmailAlertsEnabled] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
 
   // Step 4: Dispatch & Submit
-  const [batchSize, setBatchSize] = useState(10);
-  const [batchDelaySec, setBatchDelaySec] = useState(3);
-  const [perMessageDelayMs, setPerMessageDelayMs] = useState(350);
+  const [batchSize, setBatchSize] = useState(5);
+  const [batchDelaySec, setBatchDelaySec] = useState(60);
+  const [perMessageDelayMs, setPerMessageDelayMs] = useState(2000);
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [scheduledAt, setScheduledAt] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -186,7 +180,7 @@ export default function NewCampaignPage() {
 
       const flowJson = await flowRes.json().catch(() => ({}));
       const rawFlows: PublishedFlow[] = Array.isArray(flowJson?.data) ? flowJson.data : [];
-      setFlows(rawFlows.filter((f) => f.status === "PUBLISHED" || Boolean(f.metaFlowId)));
+      setFlows(rawFlows.filter((f) => f.status === "PUBLISHED" && Boolean(f.metaFlowId)));
     } catch {
       toast("Failed to load templates or flows", "error");
     } finally {
@@ -212,9 +206,12 @@ export default function NewCampaignPage() {
       };
     }
     const comps = Array.isArray(selectedTemplate.components) ? selectedTemplate.components : [];
-    const headerComp = comps.find((c) => c.type.toUpperCase() === "HEADER") || selectedTemplate.formatted_components?.header || null;
-    const bodyComp = comps.find((c) => c.type.toUpperCase() === "BODY") || selectedTemplate.formatted_components?.body || null;
-    const footerComp = comps.find((c) => c.type.toUpperCase() === "FOOTER") || selectedTemplate.formatted_components?.footer || null;
+    const headerComp =
+      comps.find((c) => c.type.toUpperCase() === "HEADER") || selectedTemplate.formatted_components?.header || null;
+    const bodyComp =
+      comps.find((c) => c.type.toUpperCase() === "BODY") || selectedTemplate.formatted_components?.body || null;
+    const footerComp =
+      comps.find((c) => c.type.toUpperCase() === "FOOTER") || selectedTemplate.formatted_components?.footer || null;
     const buttonsComp = comps.find((c) => c.type.toUpperCase() === "BUTTONS");
     const buttons = buttonsComp?.buttons || selectedTemplate.formatted_components?.buttons || [];
     const format = String(headerComp?.format || "").toUpperCase();
@@ -237,122 +234,109 @@ export default function NewCampaignPage() {
     setSelectedTemplate(tpl);
     setMediaUrl("");
     setMediaId("");
+    setBodyFallbacks({});
+    setHeaderFallbacks({});
     setHeaderVarMap({});
     setBodyVarMap({});
 
-    const comps = Array.isArray(tpl.components) ? tpl.components : [];
-    const buttonsComp = comps.find((c) => c.type.toUpperCase() === "BUTTONS");
-    const buttons = buttonsComp?.buttons || tpl.formatted_components?.buttons || [];
-    const quickReplies = buttons.filter((b) => String(b.type || "").toUpperCase() === "QUICK_REPLY");
-
-    if (quickReplies.length > 0) {
-      const defaultFlow = flows[0] || null;
-      const seededRules: CampaignRuleItem[] = quickReplies.map((btn, idx) => {
-        const lower = btn.text.toLowerCase();
-        const isNotNow =
-          lower.includes("not now") ||
-          lower.includes("not interested") ||
-          lower.includes("no") ||
-          lower.includes("stop") ||
-          lower.includes("unsubscribe");
-        const isPositive = !isNotNow;
-
-        return {
-          priority: idx,
-          name: `When "${btn.text}" is tapped`,
-          triggerType: "BUTTON_CLICK",
-          triggerValue: btn.text,
-          outcomeLabel: isNotNow ? "NOT_INTERESTED" : "INTERESTED",
-          actionType: isPositive && defaultFlow ? "SEND_FLOW" : (isNotNow ? "SEND_TEXT" : "NO_ACTION"),
-          actionConfig: isPositive && defaultFlow
-            ? {
-                flowId: defaultFlow.id,
-                metaFlowId: defaultFlow.metaFlowId,
-                flowName: defaultFlow.name,
-                flowCta: "Fill Enquiry Form",
-                bodyText: "Great! Please share a few quick details below so our team can assist you.",
-              }
-            : isNotNow
-              ? {
-                  text: "No worries at all! Feel free to message us anytime whenever you'd like details.",
-                }
-              : {},
-          isActive: true,
-        };
-      });
-      setRules(seededRules);
-    } else {
-      setRules([]);
-    }
+    setRules([
+      {
+        priority: 0,
+        triggerType: "BUTTON_CLICK",
+        triggerValue: "Interested",
+        outcomeLabel: "INTERESTED",
+        actionType: "SEND_FLOW",
+        actionConfig: { flowCta: "Fill Enquiry Form", bodyText: "Please complete this short enquiry form." },
+        isActive: true,
+      },
+      {
+        priority: 1,
+        triggerType: "BUTTON_CLICK",
+        triggerValue: "Not Interested",
+        outcomeLabel: "NOT_INTERESTED",
+        actionType: "NO_ACTION",
+        actionConfig: {},
+        isActive: true,
+      },
+    ]);
   };
 
-  // Normalize audience rows whenever CSV rows / column mappings change
-  const audienceRows = useMemo<AudienceRow[]>(() => {
-    const seen = new Set<string>();
-    const list: AudienceRow[] = [];
-    rawCsvRows.forEach((raw, idx) => {
-      const rawPhone = phoneColumn ? raw[phoneColumn] : (raw.phone_number || raw.phone || "");
-      const phone = cleanClientPhone(rawPhone);
-      const valid = isValidClientPhone(rawPhone);
-      if (valid && seen.has(phone)) return;
-      if (valid) seen.add(phone);
-
-      const contactName = (
-        (nameColumn ? raw[nameColumn] : "") ||
-        raw.parent_name ||
-        raw.student_name ||
-        raw.name ||
-        ""
-      ).trim();
-
-      list.push({
-        id: `row_${idx}`,
-        phoneNumber: phone || rawPhone,
-        contactName,
-        customFields: raw,
-        isValid: valid,
-      });
-    });
-    return list;
-  }, [rawCsvRows, phoneColumn, nameColumn]);
-
-  const validAudience = useMemo(() => audienceRows.filter((r) => r.isValid), [audienceRows]);
-  const invalidAudienceCount = audienceRows.length - validAudience.length;
-  const sampleRow = validAudience[0] || audienceRows[0] || null;
-
-  const handleCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const audience = useMemo(
+    () => expandAudience(rawCsvRows, phoneColumn, alternate, nameColumn),
+    [rawCsvRows, phoneColumn, alternate, nameColumn],
+  );
+  const audienceRows = audience.people;
+  const invalidAudienceCount = audience.invalid;
+  const sampleRow = audienceRows[0] || null;
+  const [blocked, setBlocked] = useState<string[]>([]);
+  const [live, setLive] = useState(false);
+  const [checked, setChecked] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setChecked(false);
+    setLive(false);
+    if (audienceRows.length)
+      fetch("/api/campaigns/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phones: audienceRows.map((r) => r.phoneNumber) }),
+      })
+        .then(async (res) => {
+          if (!res.ok) throw Error();
+          return res.json();
+        })
+        .then((json) => {
+          if (current) {
+            setLive(json.live === true);
+            setBlocked(json.blocked);
+            setChecked(true);
+          }
+        })
+        .catch(() => {
+          if (current) toast("Could not check opt-outs. Try importing again.", "error");
+        });
+    return () => {
+      current = false;
+    };
+  }, [audienceRows]);
+  const eligible = (r: (typeof audienceRows)[number]) =>
+    checked && !r.excluded && !blocked.includes(r.phoneNumber) && !!r.evidence && (!r.shared || r.confirmed);
+  const validAudience = audienceRows.filter(eligible);
+  const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const text = String(ev.target?.result || "");
-      const parsed = parseCsvText(text);
-      if (parsed.headers.length === 0 || parsed.rows.length === 0) {
-        toast("CSV appears empty or invalid.", "error");
-        return;
+    try {
+      let rows: Record<string, string>[];
+      let headers: string[];
+      if (file.name.toLowerCase().endsWith(".xlsx")) {
+        const read = (await import("read-excel-file")).default;
+        rows = workbookAudience(
+          await read(file, { sheet: "Recipients" }),
+          await read(file, { sheet: "Links" }),
+          await read(file, { sheet: "Summary" }),
+        );
+        headers = Object.keys(rows[0]);
+      } else {
+        ({ rows, headers } = parseCsvText(await file.text()));
       }
-
-      setCsvHeaders(parsed.headers);
-      setRawCsvRows(parsed.rows);
-
-      const detectedPhone =
-        parsed.headers.find((h) => /phone|mobile|whatsapp|number/i.test(h)) || parsed.headers[0];
-      const detectedName =
-        parsed.headers.find((h) => /parent.*name|^name$|contact.*name/i.test(h)) ||
-        parsed.headers.find((h) => /student/i.test(h)) ||
-        "";
-      const detectedStudent = parsed.headers.find((h) => /student/i.test(h)) || detectedName || parsed.headers[0];
-
-      setPhoneColumn(detectedPhone);
-      setNameColumn(detectedName);
-
-      // Auto-map {{1}} to student_name if present
-      if (templateMeta.bodyVars.includes("1") && detectedStudent) {
-        setBodyVarMap((prev) => ({ ...prev, "1": prev["1"] || detectedStudent }));
-      }
-      toast(`Loaded ${parsed.rows.length} rows from CSV`, "success");
-    };
-    reader.readAsText(file);
+      if (!rows.length || new Set(headers).size !== headers.length) throw Error("Use one table with unique column names.");
+      const alt = headers.find((h) => /alternate|secondary/i.test(h) && !/consent|evidence|id|status/i.test(h)) || "";
+      const main = headers.find((h) => h !== alt && /phone_number|mobile|whatsapp|main.*91|^phone$/i.test(h)) || headers[0];
+      setAlternate(alt);
+      setPhoneColumn(main);
+      setCsvHeaders(headers);
+      setRawCsvRows(rows);
+      setNameColumn(headers.find((h) => /parent.*name|contact.*name/i.test(h)) || "");
+      setBodyVarMap({});
+      setHeaderVarMap({});
+      setBodyFallbacks({});
+      setHeaderFallbacks({});
+      toast("Loaded " + rows.length + " records for review", "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not read audience", "error");
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
     e.target.value = "";
   };
 
@@ -366,6 +350,13 @@ export default function NewCampaignPage() {
       parent_name: manualName.trim(),
       student_name: manualStudent.trim() || manualName.trim(),
     };
+    const proof = window.prompt("Enter the opt-in evidence reference for this phone.");
+    if (!proof?.trim()) return;
+    Object.assign(newRow, {
+      consent: "Verified",
+      evidence: proof.trim(),
+      [phoneColumn || "phone_number"]: newRow.phone_number,
+    });
     const nextHeaders = Array.from(new Set([...csvHeaders, "phone_number", "parent_name", "student_name"]));
     setCsvHeaders(nextHeaders);
     if (!phoneColumn) setPhoneColumn("phone_number");
@@ -381,9 +372,7 @@ export default function NewCampaignPage() {
 
   const handleDownloadSampleCsv = () => {
     const csv =
-      "phone_number,parent_name,student_name,grade\r\n" +
-      "919876543210,Rajesh Sharma,Aarav,Grade 8\r\n" +
-      "919812345678,Meera Patel,Diya,Grade 9\r\n";
+      "student_id,school,phone_number,alternate_phone,consent,evidence,alternate_consent,alternate_evidence,review\r\n";
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -393,36 +382,10 @@ export default function NewCampaignPage() {
     URL.revokeObjectURL(url);
   };
 
-  const addRule = () => {
-    setRules((prev) => [
-      ...prev,
-      {
-        priority: prev.length,
-        name: "Custom rule",
-        triggerType: "KEYWORD",
-        triggerValue: "",
-        outcomeLabel: "INTERESTED",
-        actionType: "SEND_TEXT",
-        actionConfig: { text: "" },
-        isActive: true,
-      },
-    ]);
-  };
-
-  const updateRule = (idx: number, patch: Partial<CampaignRuleItem>) => {
-    setRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
-  };
-
   const updateRuleConfig = (idx: number, configPatch: Record<string, unknown>) => {
     setRules((prev) =>
-      prev.map((r, i) =>
-        i === idx ? { ...r, actionConfig: { ...(r.actionConfig || {}), ...configPatch } } : r
-      )
+      prev.map((r, i) => (i === idx ? { ...r, actionConfig: { ...(r.actionConfig || {}), ...configPatch } } : r)),
     );
-  };
-
-  const removeRule = (idx: number) => {
-    setRules((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const canProceedFromStep = (s: number): boolean => {
@@ -435,6 +398,14 @@ export default function NewCampaignPage() {
         toast("Select an approved WhatsApp template.", "warning");
         return false;
       }
+      if (
+        !["interested", "not interested"].every((v) =>
+          templateMeta.buttons.some((b) => b.type === "QUICK_REPLY" && normalizeButton(b.text) === v),
+        )
+      ) {
+        toast("Select a template with Interested and Not Interested quick replies.", "warning");
+        return false;
+      }
       if (templateMeta.requiresMedia && !mediaUrl.trim() && !mediaId.trim()) {
         toast(`This template requires a ${templateMeta.mediaFormat.toLowerCase()} header.`, "warning");
         return false;
@@ -442,8 +413,8 @@ export default function NewCampaignPage() {
       return true;
     }
     if (s === 2) {
-      if (validAudience.length === 0) {
-        toast("Upload a CSV or add at least one valid contact.", "warning");
+      if (invalidAudienceCount || !checked || !audienceRows.length || alternate === phoneColumn) {
+        toast("Choose distinct columns and resolve invalid phone rows.", "warning");
         return false;
       }
       const unmapped = templateMeta.bodyVars.filter((v) => !bodyVarMap[v] && !bodyFallbacks[v]);
@@ -454,6 +425,10 @@ export default function NewCampaignPage() {
       return true;
     }
     if (s === 3) {
+      if (!rules[0]?.actionConfig.flowId) {
+        toast("Choose a published Flow.", "warning");
+        return false;
+      }
       if (webhookUrl.trim() && !/^https?:\/\//i.test(webhookUrl.trim())) {
         toast("Webhook URL must start with http:// or https://", "warning");
         return false;
@@ -465,6 +440,8 @@ export default function NewCampaignPage() {
 
   const handleSubmit = async (mode: "draft" | "launch") => {
     if (!selectedTemplate) return;
+    if (![1, 2, 3].every(canProceedFromStep)) return;
+    if (mode === "launch" && !live) return;
     if (mode === "launch" && validAudience.length === 0) {
       toast("Add at least one valid recipient before launching.", "error");
       return;
@@ -474,13 +451,20 @@ export default function NewCampaignPage() {
       return;
     }
 
+    if (
+      mode === "launch" &&
+      !window.confirm(
+        "Confirm live " + (scheduleEnabled ? "schedule" : "launch") + " for the first wave of up to 25 eligible phones?",
+      )
+    )
+      return;
     setSubmitting(true);
     try {
       const payload = {
         name: name.trim(),
         description: description.trim() || null,
         templateName: selectedTemplate.name,
-        templateLanguage: selectedTemplate.language === "en" ? "en_US" : (selectedTemplate.language || "en_US"),
+        templateLanguage: selectedTemplate.language || "en_US",
         templateCategory: selectedTemplate.category || null,
         templateSnapshot: selectedTemplate,
         mediaUrl: mediaUrl.trim() || null,
@@ -504,7 +488,13 @@ export default function NewCampaignPage() {
         scheduledAt: mode === "launch" && scheduleEnabled && scheduledAt ? new Date(scheduledAt).toISOString() : null,
         launchNow: mode === "launch" && !scheduleEnabled,
         rules: rules.map((r, i) => ({ ...r, priority: i })),
-        recipients: validAudience.map((r) => ({
+        confirmWave: mode === "launch" ? 1 : undefined,
+        interestOnly: true,
+        recipients: audienceRows.map((r) => ({
+          links: r.links,
+          evidence: r.evidence,
+          confirmed: r.confirmed,
+          excluded: r.excluded,
           phoneNumber: r.phoneNumber,
           contactName: r.contactName || null,
           customFields: r.customFields,
@@ -526,7 +516,7 @@ export default function NewCampaignPage() {
           : scheduleEnabled
             ? "Campaign scheduled!"
             : "Campaign launched! Sending in background.",
-        "success"
+        "success",
       );
       router.push(campaignId ? `/protected/campaigns/${campaignId}` : "/protected/campaigns");
     } catch (err) {
@@ -543,7 +533,7 @@ export default function NewCampaignPage() {
       (t) =>
         t.name.toLowerCase().includes(q) ||
         t.category.toLowerCase().includes(q) ||
-        (t.formatted_components?.body?.text || "").toLowerCase().includes(q)
+        (t.formatted_components?.body?.text || "").toLowerCase().includes(q),
     );
   }, [templates, templateSearch]);
 
@@ -582,7 +572,7 @@ export default function NewCampaignPage() {
                 key={s.id}
                 type="button"
                 onClick={() => {
-                  if (s.id < step || canProceedFromStep(step)) setStep(s.id);
+                  if (s.id < step || (s.id === step + 1 && canProceedFromStep(step))) setStep(s.id);
                 }}
                 className={`flex items-center gap-3 p-3 rounded-2xl border text-left transition-all ${
                   active
@@ -645,7 +635,10 @@ export default function NewCampaignPage() {
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <Label>Select Approved WhatsApp Template *</Label>
-                    <Link href="/protected/templates/new" className="text-xs text-[#2D583F] dark:text-[#8EAE95] hover:underline font-medium">
+                    <Link
+                      href="/protected/templates/new"
+                      className="text-xs text-[#2D583F] dark:text-[#8EAE95] hover:underline font-medium"
+                    >
                       + Create template
                     </Link>
                   </div>
@@ -677,9 +670,7 @@ export default function NewCampaignPage() {
                           tpl.formatted_components?.buttons?.length ||
                           0;
                         const body =
-                          tpl.components?.find((c) => c.type === "BODY")?.text ||
-                          tpl.formatted_components?.body?.text ||
-                          "";
+                          tpl.components?.find((c) => c.type === "BODY")?.text || tpl.formatted_components?.body?.text || "";
                         return (
                           <button
                             key={tpl.id}
@@ -697,7 +688,9 @@ export default function NewCampaignPage() {
                             </div>
                             <p className="text-[11px] text-stone-500 line-clamp-3 whitespace-pre-wrap">{body}</p>
                             <div className="flex items-center gap-1.5 mt-2">
-                              <Badge variant="outline" className="text-[10px]">{tpl.category}</Badge>
+                              <Badge variant="outline" className="text-[10px]">
+                                {tpl.category}
+                              </Badge>
                               {btnCount > 0 && (
                                 <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-800 border-amber-200">
                                   {btnCount} button{btnCount === 1 ? "" : "s"}
@@ -744,22 +737,27 @@ export default function NewCampaignPage() {
               <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-5 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="font-semibold text-base">Upload Audience CSV</h2>
+                    <h2 className="font-semibold text-base">Import students and phones</h2>
                     <p className="text-xs text-stone-500">
-                      Include columns like <code className="bg-stone-100 dark:bg-stone-800 px-1 rounded">phone_number</code>,{" "}
-                      <code className="bg-stone-100 dark:bg-stone-800 px-1 rounded">parent_name</code>,{" "}
-                      <code className="bg-stone-100 dark:bg-stone-800 px-1 rounded">student_name</code>.
+                      Use the cleaned XLSX or a CSV with separate main and alternate numbers. Select a batch in Summary C23
+                      before importing, or leave it blank to review all phones. Only verified phones with evidence can enter
+                      a wave.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Button variant="outline" size="sm" onClick={handleDownloadSampleCsv} className="gap-1.5 rounded-xl text-xs">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleDownloadSampleCsv}
+                      className="gap-1.5 rounded-xl text-xs"
+                    >
                       <Download className="size-3.5" />
                       Sample CSV
                     </Button>
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept=".csv,text/csv"
+                      accept=".csv,.xlsx"
                       onChange={handleCsvUpload}
                       className="hidden"
                     />
@@ -769,7 +767,7 @@ export default function NewCampaignPage() {
                       className="gap-1.5 rounded-xl bg-[#2D583F] hover:bg-[#234631] text-white text-xs"
                     >
                       <Upload className="size-3.5" />
-                      Upload CSV
+                      Upload CSV or XLSX
                     </Button>
                   </div>
                 </div>
@@ -794,7 +792,13 @@ export default function NewCampaignPage() {
                     placeholder="Student Name ({{1}})"
                     className="h-8 text-xs rounded-lg bg-white dark:bg-[#131915]"
                   />
-                  <Button type="button" variant="outline" size="sm" onClick={handleAddManualRow} className="h-8 text-xs rounded-lg gap-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleAddManualRow}
+                    className="h-8 text-xs rounded-lg gap-1"
+                  >
                     <Plus className="size-3.5" /> Add Contact
                   </Button>
                 </div>
@@ -805,12 +809,32 @@ export default function NewCampaignPage() {
                       <Label className="text-xs">Phone Number Column *</Label>
                       <select
                         value={phoneColumn}
-                        onChange={(e) => setPhoneColumn(e.target.value)}
+                        onChange={(e) => {
+                          setPhoneColumn(e.target.value);
+                          if (e.target.value === alternate) setAlternate("");
+                        }}
                         className="w-full h-9 rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#131915] px-3 text-xs"
                       >
                         {csvHeaders.map((h) => (
-                          <option key={h} value={h}>{h}</option>
+                          <option key={h} value={h}>
+                            {h}
+                          </option>
                         ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">Alternate number</Label>
+                      <select
+                        value={alternate}
+                        onChange={(e) => setAlternate(e.target.value)}
+                        className="w-full h-9 border rounded-xl px-3 text-xs"
+                      >
+                        <option value="">None</option>
+                        {csvHeaders
+                          .filter((h) => h !== phoneColumn)
+                          .map((h) => (
+                            <option key={h}>{h}</option>
+                          ))}
                       </select>
                     </div>
                     <div className="space-y-1">
@@ -822,7 +846,9 @@ export default function NewCampaignPage() {
                       >
                         <option value="">Auto-detect</option>
                         {csvHeaders.map((h) => (
-                          <option key={h} value={h}>{h}</option>
+                          <option key={h} value={h}>
+                            {h}
+                          </option>
                         ))}
                       </select>
                     </div>
@@ -846,7 +872,9 @@ export default function NewCampaignPage() {
                         >
                           <option value="">Choose CSV column…</option>
                           {csvHeaders.map((h) => (
-                            <option key={h} value={h}>{h}</option>
+                            <option key={h} value={h}>
+                              {h}
+                            </option>
                           ))}
                         </select>
                         <Input
@@ -867,7 +895,9 @@ export default function NewCampaignPage() {
                         >
                           <option value="">Choose CSV column…</option>
                           {csvHeaders.map((h) => (
-                            <option key={h} value={h}>{h}</option>
+                            <option key={h} value={h}>
+                              {h}
+                            </option>
                           ))}
                         </select>
                         <Input
@@ -882,19 +912,24 @@ export default function NewCampaignPage() {
                 )}
 
                 {/* Audience preview table */}
-                {audienceRows.length > 0 && (
+                {rawCsvRows.length > 0 && (
                   <div className="space-y-2 pt-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold">
-                        Audience Preview:{" "}
+                        {audienceRows.length} unique phones · {audience.repeats} repeats · {audience.shared} shared ·{" "}
+                        {checked ? blocked.length + " suppressed" : "Checking opt-outs"} ·
                         <span className="text-emerald-700 dark:text-emerald-400">{validAudience.length} valid</span>
                         {invalidAudienceCount > 0 && (
-                          <span className="text-red-600 ml-2">{invalidAudienceCount} invalid (skipped)</span>
+                          <span className="text-red-600 ml-2">
+                            {invalidAudienceCount} invalid. Correct the source before continuing.
+                          </span>
                         )}
                       </span>
                       <button
                         type="button"
                         onClick={() => {
+                          setAlternate("");
+                          setPhoneColumn("");
                           setRawCsvRows([]);
                           setCsvHeaders([]);
                         }}
@@ -903,6 +938,15 @@ export default function NewCampaignPage() {
                         Clear all
                       </button>
                     </div>
+                    <p className="text-xs text-stone-500">
+                      CSV consent requires Verified and an evidence reference for each phone. Set review to Confirmed for
+                      shared numbers. Held phones remain in the audit report.
+                    </p>
+                    {audience.invalidRows.map((row) => (
+                      <p key={row.id} className="text-xs text-red-600">
+                        {row.links[0].source} needs a valid number
+                      </p>
+                    ))}
                     <div className="max-h-56 overflow-y-auto rounded-xl border border-stone-200 dark:border-stone-800">
                       <table className="w-full text-xs">
                         <thead className="bg-stone-50 dark:bg-stone-900 sticky top-0 text-left">
@@ -916,20 +960,22 @@ export default function NewCampaignPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-stone-100 dark:divide-stone-800">
-                          {audienceRows.slice(0, 50).map((r) => (
+                          {audienceRows.map((r) => (
                             <tr key={r.id}>
                               <td className="p-2.5 font-mono">{r.phoneNumber}</td>
-                              <td className="p-2.5">{r.contactName || "—"}</td>
+                              <td className="p-2.5">
+                                {r.links.map((l) => l.studentId + " (" + l.role + ")").join(", ")} {r.contactName}
+                              </td>
                               {templateMeta.bodyVars.map((v) => (
                                 <td key={v} className="p-2.5 font-medium text-[#2D583F] dark:text-[#8EAE95]">
                                   {replacePreviewVars(`{{${v}}}`, bodyVarMap, bodyFallbacks, r)}
                                 </td>
                               ))}
                               <td className="p-2.5">
-                                {r.isValid ? (
+                                {eligible(r) ? (
                                   <span className="text-emerald-600 font-medium">Valid</span>
                                 ) : (
-                                  <span className="text-red-600 font-medium">Invalid</span>
+                                  <span className="text-red-600 font-medium">Held</span>
                                 )}
                               </td>
                             </tr>
@@ -946,174 +992,80 @@ export default function NewCampaignPage() {
             {step === 3 && (
               <div className="space-y-5">
                 <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-5 space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h2 className="font-semibold text-base">Response Rules & Automation</h2>
-                      <p className="text-xs text-stone-500">
-                        Define what happens when a lead taps a button or replies. Clicking a button opens a free 24-hour WhatsApp window so you can send a Flow immediately.
-                      </p>
-                    </div>
-                    <Button type="button" variant="outline" size="sm" onClick={addRule} className="gap-1 rounded-xl text-xs shrink-0">
-                      <Plus className="size-3.5" /> Add Rule
-                    </Button>
-                  </div>
-
-                  {rules.length === 0 ? (
-                    <p className="text-xs text-stone-500 text-center py-6 border border-dashed rounded-xl">
-                      No rules yet. Click &ldquo;Add Rule&rdquo; to automate button clicks or replies.
-                    </p>
-                  ) : (
-                    <div className="space-y-3">
-                      {rules.map((rule, idx) => (
-                        <div key={idx} className="p-4 rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/50 dark:bg-stone-900/40 space-y-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-[#2D583F] dark:text-[#8EAE95]">
-                              Rule {idx + 1}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => removeRule(idx)}
-                              className="text-stone-400 hover:text-red-600"
-                              title="Remove rule"
-                            >
-                              <Trash2 className="size-3.5" />
-                            </button>
-                          </div>
-
-                          <div className="grid sm:grid-cols-3 gap-2.5">
-                            <div className="space-y-1">
-                              <Label className="text-[11px]">Trigger</Label>
-                              <select
-                                value={rule.triggerType}
-                                onChange={(e) =>
-                                  updateRule(idx, { triggerType: e.target.value as CampaignRuleTriggerType })
-                                }
-                                className="w-full h-9 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#131915] px-2.5 text-xs"
-                              >
-                                <option value="BUTTON_CLICK">Button Click</option>
-                                <option value="KEYWORD">Keyword Match</option>
-                                <option value="ANY_REPLY">Any Reply</option>
-                              </select>
-                            </div>
-                            <div className="space-y-1">
-                              <Label className="text-[11px]">Match Value</Label>
-                              <Input
-                                value={rule.triggerValue || ""}
-                                onChange={(e) => updateRule(idx, { triggerValue: e.target.value })}
-                                placeholder='e.g. "Interested"'
-                                disabled={rule.triggerType === "ANY_REPLY"}
-                                className="h-9 text-xs rounded-lg bg-white dark:bg-[#131915]"
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <Label className="text-[11px]">Track Outcome As</Label>
-                              <select
-                                value={rule.outcomeLabel}
-                                onChange={(e) =>
-                                  updateRule(idx, { outcomeLabel: e.target.value as CampaignOutcome })
-                                }
-                                className="w-full h-9 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#131915] px-2.5 text-xs"
-                              >
-                                <option value="INTERESTED">Interested</option>
-                                <option value="NOT_INTERESTED">Not Interested</option>
-                                <option value="REPLIED_OTHER">Replied (Other)</option>
-                              </select>
-                            </div>
-                          </div>
-
-                          <div className="space-y-2">
-                            <Label className="text-[11px]">Action</Label>
-                            <select
-                              value={rule.actionType}
-                              onChange={(e) =>
-                                updateRule(idx, { actionType: e.target.value as CampaignRuleActionType })
-                              }
-                              className="w-full h-9 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#131915] px-2.5 text-xs"
-                            >
-                              <option value="SEND_FLOW">Send WhatsApp Flow (Enquiry Form)</option>
-                              <option value="SEND_TEXT">Send Text Reply</option>
-                              <option value="NO_ACTION">Track Only (No Reply)</option>
-                            </select>
-
-                            {rule.actionType === "SEND_FLOW" && (
-                              <div className="grid sm:grid-cols-2 gap-2.5 pt-1">
-                                <div className="space-y-1 sm:col-span-2">
-                                  <Label className="text-[11px] flex items-center gap-1">
-                                    <Workflow className="size-3.5 text-[#5F7C65]" /> Select Published Flow
-                                  </Label>
-                                  <select
-                                    value={String(rule.actionConfig?.flowId || "")}
-                                    onChange={(e) => {
-                                      const f = flows.find((fl) => fl.id === e.target.value);
-                                      updateRuleConfig(idx, {
-                                        flowId: f?.id || "",
-                                        metaFlowId: f?.metaFlowId || null,
-                                        flowName: f?.name || null,
-                                      });
-                                    }}
-                                    className="w-full h-9 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#131915] px-2.5 text-xs"
-                                  >
-                                    <option value="">Choose a published Flow…</option>
-                                    {flows.map((f) => (
-                                      <option key={f.id} value={f.id}>
-                                        {f.name} ({f.category})
-                                      </option>
-                                    ))}
-                                  </select>
-                                  {flows.length === 0 && (
-                                    <p className="text-[11px] text-amber-600">
-                                      No published Flows found. Create & publish one in{" "}
-                                      <Link href="/protected/flows/new" className="underline">Flows Builder</Link>.
-                                    </p>
-                                  )}
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-[11px]">Flow Button CTA (max 20 chars)</Label>
-                                  <Input
-                                    value={String(rule.actionConfig?.flowCta || "")}
-                                    onChange={(e) => updateRuleConfig(idx, { flowCta: e.target.value.slice(0, 20) })}
-                                    placeholder="Fill Enquiry Form"
-                                    className="h-9 text-xs rounded-lg bg-white dark:bg-[#131915]"
-                                  />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-[11px]">Flow Header (optional)</Label>
-                                  <Input
-                                    value={String(rule.actionConfig?.headerText || "")}
-                                    onChange={(e) => updateRuleConfig(idx, { headerText: e.target.value })}
-                                    placeholder="Quick Enquiry"
-                                    className="h-9 text-xs rounded-lg bg-white dark:bg-[#131915]"
-                                  />
-                                </div>
-                                <div className="space-y-1 sm:col-span-2">
-                                  <Label className="text-[11px]">
-                                    Flow Body Text (supports {`{{1}}`} & CSV columns like {`{{student_name}}`})
-                                  </Label>
-                                  <Textarea
-                                    value={String(rule.actionConfig?.bodyText || "")}
-                                    onChange={(e) => updateRuleConfig(idx, { bodyText: e.target.value })}
-                                    rows={2}
-                                    placeholder="Great! Please fill in a few quick details for {{1}} so we can share the best batch."
-                                    className="text-xs rounded-lg bg-white dark:bg-[#131915]"
-                                  />
-                                </div>
-                              </div>
-                            )}
-
-                            {rule.actionType === "SEND_TEXT" && (
-                              <Textarea
-                                value={String(rule.actionConfig?.text || "")}
-                                onChange={(e) => updateRuleConfig(idx, { text: e.target.value })}
-                                rows={2}
-                                placeholder="No problem! Reach out anytime if you'd like details."
-                                className="text-xs rounded-lg bg-white dark:bg-[#131915]"
-                              />
-                            )}
-                          </div>
+                  <h2 className="font-semibold text-base">Interested replies</h2>
+                  <p className="text-sm">
+                    An Interested tap on the campaign message queues one Flow. Not Interested, other buttons and text replies
+                    are recorded without a follow-up.
+                  </p>
+                  {rules.slice(0, 1).map((rule, idx) => (
+                    <div key={idx}>
+                      <div className="grid sm:grid-cols-2 gap-2.5 pt-1">
+                        <div className="space-y-1 sm:col-span-2">
+                          <Label className="text-[11px] flex items-center gap-1">
+                            <Workflow className="size-3.5 text-[#5F7C65]" /> Select Published Flow
+                          </Label>
+                          <select
+                            value={String(rule.actionConfig?.flowId || "")}
+                            onChange={(e) => {
+                              const f = flows.find((fl) => fl.id === e.target.value);
+                              updateRuleConfig(idx, {
+                                flowId: f?.id || "",
+                                metaFlowId: f?.metaFlowId || null,
+                                flowName: f?.name || null,
+                              });
+                            }}
+                            className="w-full h-9 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#131915] px-2.5 text-xs"
+                          >
+                            <option value="">Choose a published Flow…</option>
+                            {flows.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.name} ({f.category})
+                              </option>
+                            ))}
+                          </select>
+                          {flows.length === 0 && (
+                            <p className="text-[11px] text-amber-600">
+                              No published Flows found. Create & publish one in{" "}
+                              <Link href="/protected/flows/new" className="underline">
+                                Flows Builder
+                              </Link>
+                              .
+                            </p>
+                          )}
                         </div>
-                      ))}
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">Flow Button CTA (max 20 chars)</Label>
+                          <Input
+                            value={String(rule.actionConfig?.flowCta || "")}
+                            onChange={(e) => updateRuleConfig(idx, { flowCta: e.target.value.slice(0, 20) })}
+                            placeholder="Fill Enquiry Form"
+                            className="h-9 text-xs rounded-lg bg-white dark:bg-[#131915]"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">Flow Header (optional)</Label>
+                          <Input
+                            value={String(rule.actionConfig?.headerText || "")}
+                            onChange={(e) => updateRuleConfig(idx, { headerText: e.target.value })}
+                            placeholder="Quick Enquiry"
+                            className="h-9 text-xs rounded-lg bg-white dark:bg-[#131915]"
+                          />
+                        </div>
+                        <div className="space-y-1 sm:col-span-2">
+                          <Label className="text-[11px]">
+                            Flow Body Text (supports {`{{1}}`} & CSV columns like {`{{student_name}}`})
+                          </Label>
+                          <Textarea
+                            value={String(rule.actionConfig?.bodyText || "")}
+                            onChange={(e) => updateRuleConfig(idx, { bodyText: e.target.value })}
+                            rows={2}
+                            placeholder="Great! Please fill in a few quick details for {{1}} so we can share the best batch."
+                            className="text-xs rounded-lg bg-white dark:bg-[#131915]"
+                          />
+                        </div>
+                      </div>
                     </div>
-                  )}
+                  ))}
                 </div>
 
                 {/* Alerts & Optional n8n Webhook */}
@@ -1132,7 +1084,7 @@ export default function NewCampaignPage() {
                       <Bell className="size-4 text-[#5F7C65]" />
                       <div>
                         <p className="font-medium">Mobile Push Alerts</p>
-                        <p className="text-[11px] text-stone-500">Ping app on Interested & Form Submit</p>
+                        <p className="text-[11px] text-stone-500">Notify on form submission</p>
                       </div>
                     </label>
                     <label className="flex items-center gap-2.5 p-3 rounded-xl border border-stone-200 dark:border-stone-800 cursor-pointer">
@@ -1189,6 +1141,10 @@ export default function NewCampaignPage() {
             {step === 4 && (
               <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-5 space-y-5">
                 <h2 className="font-semibold text-base">Review & Launch</h2>
+                <p className="text-sm">
+                  {audienceRows.length - validAudience.length} phones excluded.{" "}
+                  {live ? "Only the first wave will be released." : "Draft mode. No messages can be sent."}
+                </p>
 
                 <div className="grid sm:grid-cols-3 gap-3 text-xs">
                   <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-stone-900 border border-stone-200/70 dark:border-stone-800">
@@ -1196,7 +1152,7 @@ export default function NewCampaignPage() {
                     <p className="font-semibold font-mono mt-0.5 truncate">{selectedTemplate?.name}</p>
                   </div>
                   <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-stone-900 border border-stone-200/70 dark:border-stone-800">
-                    <p className="text-stone-500">Valid Recipients</p>
+                    <p className="text-stone-500">Eligible phones</p>
                     <p className="font-semibold text-lg text-[#2D583F] dark:text-[#8EAE95]">{validAudience.length}</p>
                   </div>
                   <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-stone-900 border border-stone-200/70 dark:border-stone-800">
@@ -1259,7 +1215,8 @@ export default function NewCampaignPage() {
                     />
                   )}
                   <p className="text-[11px] text-stone-500">
-                    Dispatch runs on the WaChat backend server — you can safely close your browser tab while messages send and track conversions live.
+                    Each wave needs approval. The first wave contains up to 25 phones, the second up to 50, then up to 100. A
+                    batch is a smaller group within a wave. Missing quality or capacity data pauses sending.
                   </p>
                 </div>
 
@@ -1276,12 +1233,16 @@ export default function NewCampaignPage() {
                   </Button>
                   <Button
                     type="button"
-                    disabled={submitting}
+                    disabled={submitting || !live || !validAudience.length}
                     onClick={() => void handleSubmit("launch")}
                     className="gap-1.5 rounded-xl bg-[#2D583F] hover:bg-[#234631] text-white"
                   >
                     {submitting ? <Loader2 className="size-4 animate-spin" /> : <Rocket className="size-4" />}
-                    {scheduleEnabled ? "Schedule Campaign" : `Launch to ${validAudience.length} Recipients`}
+                    {!live
+                      ? "Live sending disabled"
+                      : scheduleEnabled
+                        ? "Schedule Campaign"
+                        : `Launch wave 1 (${Math.min(25, validAudience.length)})`}
                   </Button>
                 </div>
               </div>
@@ -1360,7 +1321,10 @@ export default function NewCampaignPage() {
                 <div className="pt-2 border-t border-stone-100 dark:border-stone-800 space-y-1.5">
                   <p className="text-[11px] font-semibold text-stone-500 uppercase tracking-wider">Automated Flow</p>
                   {rules.map((r, i) => (
-                    <div key={i} className="text-[11px] flex items-center justify-between gap-2 text-stone-600 dark:text-stone-300">
+                    <div
+                      key={i}
+                      className="text-[11px] flex items-center justify-between gap-2 text-stone-600 dark:text-stone-300"
+                    >
                       <span className="truncate">
                         {r.triggerType === "BUTTON_CLICK" ? `"${r.triggerValue}"` : r.triggerType}
                       </span>

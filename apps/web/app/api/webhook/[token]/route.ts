@@ -1,3 +1,4 @@
+import { captureCampaignEvents } from "@repo/db/campaign-inbox";
 import { NextRequest, NextResponse } from 'next/server';
 import { Prisma, prisma } from '@/lib/prisma';
 import { downloadAndUploadToS3 } from '@/lib/aws-s3';
@@ -7,10 +8,7 @@ import {
   formatFlowReplyForChat,
   recordFlowSubmissionAndNotify,
 } from '@/lib/flows/flow-submission-webhook';
-import {
-  forwardCampaignInboundEvent,
-  forwardCampaignStatusEvent,
-} from '@/lib/campaigns/webhook-bridge';
+
 import {
   publishChatMessageEvent,
   publishChatReactionEvent,
@@ -194,15 +192,6 @@ async function processStatusUpdate(statusItem: WebhookStatusItem) {
   });
 
   if (!existing) {
-    const firstErr = Array.isArray(statusItem.errors) ? statusItem.errors[0] : null;
-    void forwardCampaignStatusEvent({
-      messageId: String(messageId),
-      status: targetStatus,
-      timestamp: statusDate.toISOString(),
-      errorMessage: firstErr
-        ? firstErr.error_data?.details || firstErr.message || firstErr.title || `Error ${firstErr.code}`
-        : null,
-    });
     return;
   }
 
@@ -254,12 +243,7 @@ async function processStatusUpdate(statusItem: WebhookStatusItem) {
       });
     }
 
-    void forwardCampaignStatusEvent({
-      messageId: updated.id,
-      status: updated.status,
-      timestamp: statusDate.toISOString(),
-      errorMessage: updated.errorMessage ?? null,
-    });
+
   } catch (e) {
     console.error(`[Webhook Status /:token] Error updating ${messageId}:`, e);
   }
@@ -389,7 +373,7 @@ async function getWhatsAppMediaUrl(
 function processMessageContent(message: WhatsAppMessage) {
   let content = '';
   let messageType: string = message.type;
-  let mediaData: Record<string, any> | null = null;
+  let mediaData: Record<string, unknown> | null = null;
 
   switch (message.type) {
     case 'text':
@@ -504,7 +488,11 @@ export async function POST(
 ) {
   try {
     const { token: webhookToken } = await params;
-    const body = await request.json();
+    const raw = await request.text();
+    if (!await captureCampaignEvents(raw, request.headers.get("x-hub-signature-256"))) {
+      return new NextResponse("Forbidden", { status: 403 });
+    }
+    const body = JSON.parse(raw);
 
     if (!webhookToken) {
       console.error('[Webhook POST /:token] No webhook token in URL');
@@ -725,7 +713,7 @@ export async function POST(
 
           // Handle media upload to S3 if applicable
           let s3UploadSuccess = false;
-          if (mediaData && mediaData.id && accessToken) {
+          if (mediaData && typeof mediaData.id==="string" && mediaData.id && accessToken) {
             try {
               const whatsappMediaUrl = await getWhatsAppMediaUrl(mediaData.id, accessToken, apiVersion);
               if (whatsappMediaUrl && /^\d+$/.test(mediaData.id)) {
@@ -733,7 +721,7 @@ export async function POST(
                   whatsappMediaUrl,
                   cleanPhone,
                   mediaData.id,
-                  mediaData.mime_type || 'application/octet-stream',
+                  typeof mediaData.mime_type==='string' ? mediaData.mime_type : 'application/octet-stream',
                   accessToken
                 );
                 s3UploadSuccess = s3UploadedBytes > 0;
@@ -812,35 +800,7 @@ export async function POST(
               console.warn('[Webhook POST /:token] Message push delivery warning:', pushErr);
             });
 
-            if (
-              message.type === 'button' ||
-              (message.type === 'interactive' && !message.interactive?.nfm_reply) ||
-              message.type === 'text'
-            ) {
-              const isButtonReply =
-                message.type === 'button' ||
-                Boolean(message.interactive?.button_reply || message.interactive?.list_reply);
-              void forwardCampaignInboundEvent({
-                userId: businessOwnerId,
-                contactId: existingContact.id,
-                contactName: existingContact.customName || existingContact.whatsappName || null,
-                messageId: message.id,
-                contextMessageId: message.context?.id ? String(message.context.id) : null,
-                messageType: isButtonReply ? 'button' : 'text',
-                buttonText:
-                  message.button?.text ||
-                  message.interactive?.button_reply?.title ||
-                  message.interactive?.list_reply?.title ||
-                  null,
-                buttonPayload: message.button?.payload || null,
-                buttonId:
-                  message.interactive?.button_reply?.id ||
-                  message.interactive?.list_reply?.id ||
-                  null,
-                text: message.type === 'text' ? message.text?.body || '' : null,
-                timestamp: messageTimestamp,
-              });
-            }
+
           } catch (messageError: unknown) {
             console.error('[Webhook POST /:token] Error storing message:', messageError);
           }

@@ -543,6 +543,9 @@ enum CampaignRuleActionType {
 }
 
 enum CampaignDeliveryStatus {
+  ACCEPTED
+  HELD
+  UNCONFIRMED
   PENDING
   SENDING
   SENT
@@ -577,6 +580,14 @@ model Campaign {
   variableMapping    Json           @default("{}") @map("variable_mapping")
   mediaUrl           String?        @map("media_url") @db.Text
   mediaId            String?        @map("media_id") @db.Text
+
+  interestOnly Boolean @default(false)
+  senderId String?
+  purpose String @default("marketing")
+  wave Int @default(1)
+  pauseReason String?
+  nextRunAt DateTime @default(now())
+  health Json?
 
   // Dispatch / rate limiting configuration
   batchSize          Int            @default(10) @map("batch_size")
@@ -640,6 +651,21 @@ model CampaignRecipient {
   variables         Json                   @default("{}")
   customFields      Json                   @default("{}") @map("custom_fields")
 
+  sequence Int @default(0)
+  wave Int @default(1)
+  batch Int @default(1)
+  evidence String?
+  consentAt DateTime?
+  nextAttemptAt DateTime?
+  acceptedAt DateTime?
+  errorCode String?
+  flowStatus String?
+  flowDueAt DateTime?
+  decisionAt DateTime?
+  decision String?
+  links CampaignStudentLink[]
+  history CampaignAttempt[]
+
   // Exact correlation keys
   outboundMessageId String?                @unique @map("outbound_message_id") @db.Text
   flowMessageId     String?                @unique @map("flow_message_id") @db.Text
@@ -677,6 +703,7 @@ model CampaignRecipient {
   @@index([campaignId, outcome], name: "idx_campaign_recipients_campaign_outcome")
   @@index([contactId], name: "idx_campaign_recipients_contact_id")
   @@index([flowSubmissionId], name: "idx_campaign_recipients_flow_submission_id")
+  @@index([campaignId, wave, deliveryStatus, sequence])
   @@map("campaign_recipients")
 }
 
@@ -697,4 +724,61 @@ model CampaignEvent {
   @@index([recipientId, occurredAt(sort: Asc)], name: "idx_campaign_events_recipient_date")
   @@index([campaignId, eventType], name: "idx_campaign_events_campaign_type")
   @@map("campaign_events")
+}
+
+model CampaignStudentLink {
+  recipientId String @db.Uuid
+  studentId String
+  role String
+  source String
+  school String?
+  recipient CampaignRecipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  @@id([recipientId, studentId, role])
+  @@map("campaign_student_links")
+}
+
+model CampaignAttempt {
+  id String @id @default(uuid()) @db.Uuid
+  recipientId String @db.Uuid
+  recipient CampaignRecipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  kind String
+  number Int
+  senderId String
+  providerId String? @unique
+  state String
+  code String?
+  detail String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([recipientId, kind, number])
+  @@index([senderId, createdAt])
+  @@map("campaign_attempts")
+}
+
+model CampaignSuppression {
+  userId String
+  phone String
+  reason String
+  createdAt DateTime @default(now())
+  @@id([userId, phone])
+  @@map("campaign_suppressions")
+}
+
+model CampaignGate {
+  senderId String @id
+  availableAt DateTime
+  @@map("campaign_gates")
+}
+
+model CampaignInbox {
+  key String @id
+  senderId String
+  payload Json
+  due DateTime @default(now())
+  createdAt DateTime @default(now())
+  tries Int @default(0)
+  done Boolean @default(false)
+  error String?
+  @@index([done,due])
+  @@map("campaign_inbox")
 }

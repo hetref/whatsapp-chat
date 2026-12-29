@@ -446,10 +446,10 @@ export async function GET(request: NextRequest) {
         days,
       },
       quality: {
-        rating: phoneQuality?.quality_rating || 'GREEN',
-        status: phoneQuality?.status || 'CONNECTED',
+        rating: phoneQuality?.quality_rating || 'UNKNOWN',
+        status: phoneQuality?.status || 'UNKNOWN',
         throughput: phoneQuality?.throughput?.level || 'STANDARD',
-        historyText: 'No quality flags or policy violations in the last 30 days',
+        historyText: phoneQuality?.quality_rating ? 'Latest reported phone quality' : 'Phone quality is unavailable',
       },
       // 1. All Messages Card (Driven directly from Meta)
       allMessages: {

@@ -93,7 +93,7 @@ export default function CampaignsPage() {
 
   const summary = useMemo(() => {
     const totalReached = campaigns.reduce(
-      (sum, c) => sum + (c.stats?.deliveredCumulative || c.stats?.sentCumulative || 0),
+      (sum, c) => sum + (c.stats?.deliveredCumulative || 0),
       0
     );
     const totalConverted = campaigns.reduce((sum, c) => sum + (c.stats?.formSubmitted || 0), 0);
@@ -107,6 +107,7 @@ export default function CampaignsPage() {
   }, [campaigns]);
 
   const handleToggleStatus = async (campaign: CampaignListItem) => {
+    if(campaign.status!=="SENDING"){window.location.href="/protected/campaigns/"+campaign.id;return;}
     setBusyId(campaign.id);
     try {
       const endpoint = campaign.status === "SENDING" ? "pause" : "launch";
@@ -342,7 +343,7 @@ export default function CampaignsPage() {
                           ) : (
                             <Play className="size-3.5" />
                           )}
-                          {campaign.status === "SENDING" ? "Pause" : "Launch"}
+                          {campaign.status === "SENDING" ? "Pause" : "Review"}
                         </Button>
                       )}
 

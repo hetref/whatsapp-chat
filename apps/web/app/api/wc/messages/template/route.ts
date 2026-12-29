@@ -1,3 +1,4 @@
+import { reserveTemplateSlot } from '@repo/db/campaign-inbox';
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateApiRequest, createErrorResponse, createSuccessResponse } from '@/lib/api-middleware';
 import { prisma } from '@/lib/prisma';
@@ -112,6 +113,8 @@ export async function POST(request: NextRequest) {
         };
 
 
+        const restriction=await reserveTemplateSlot(userId,settings.phoneNumberId,cleanPhoneNumber);
+        if(restriction)return createErrorResponse(restriction,429,'TEMPLATE_RESTRICTED');
         // Send message via WhatsApp Cloud API
         const whatsappResponse = await fetch(whatsappApiUrl, {
             method: 'POST',

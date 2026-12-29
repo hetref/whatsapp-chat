@@ -28,13 +28,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Toaster, toast } from "@/components/ui/toast";
 import { useCampaignRealtime } from "@/hooks/use-campaign-realtime";
 import {
@@ -54,6 +48,7 @@ const FILTER_TABS = [
   { key: "NOT_INTERESTED", label: "Not Interested" },
   { key: "REPLIED_OTHER", label: "Replied (Other)" },
   { key: "NO_REPLY", label: "No Reply" },
+  ...["ACCEPTED", "HELD", "UNCONFIRMED", "SKIPPED"].map((key) => ({ key, label: key.toLowerCase() })),
   { key: "FAILED", label: "Failed" },
 ];
 
@@ -141,6 +136,16 @@ export default function CampaignAnalyticsPage() {
     void refreshAll();
   }, [refreshAll]);
 
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        void loadAnalytics();
+        void loadRecipients();
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [loadAnalytics, loadRecipients]);
+
   // Live Upstash Realtime updates (throttled so burst sends don't hammer the API)
   const { status: realtimeStatus } = useCampaignRealtime({
     campaignId,
@@ -162,9 +167,24 @@ export default function CampaignAnalyticsPage() {
   }, []);
 
   const handleLifecycleAction = async (action: "launch" | "pause" | "retry-failed") => {
+    if (
+      action === "launch" &&
+      !window.confirm(
+        "Release wave " +
+          analytics?.campaign.wave +
+          " with " +
+          analytics?.campaign.wavePending +
+          " pending phones for live dispatch?",
+      )
+    )
+      return;
     setBusyAction(true);
     try {
-      const res = await fetch(`/api/campaigns/${campaignId}/${action}`, { method: "POST" });
+      const res = await fetch(`/api/campaigns/${campaignId}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmWave: analytics?.campaign.wave }),
+      });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || `Action failed`);
       toast(
@@ -173,7 +193,7 @@ export default function CampaignAnalyticsPage() {
           : action === "retry-failed"
             ? `Re-queued ${json.requeued} failed recipients`
             : "Campaign started",
-        "success"
+        "success",
       );
       await refreshAll();
     } catch (err) {
@@ -205,20 +225,44 @@ export default function CampaignAnalyticsPage() {
     if (!analytics) return [];
     const o = analytics.outcomes;
     const total =
-      o.formSubmitted +
-      o.interestedWarm +
-      o.interestedDropped +
-      o.notInterested +
-      o.repliedOther +
-      o.noReply +
-      o.failed;
+      o.formSubmitted + o.interestedWarm + o.interestedDropped + o.notInterested + o.repliedOther + o.noReply + o.failed;
     const pct = (n: number) => (total > 0 ? Math.round((n / total) * 1000) / 10 : 0);
     return [
-      { key: "FORM_SUBMITTED", label: "Converted (Submitted)", count: o.formSubmitted, pct: pct(o.formSubmitted), color: "bg-emerald-600" },
-      { key: "INTERESTED_WARM", label: "Interested · Warm", count: o.interestedWarm, pct: pct(o.interestedWarm), color: "bg-sky-500" },
-      { key: "INTERESTED_DROPPED", label: "Interested · Dropped", count: o.interestedDropped, pct: pct(o.interestedDropped), color: "bg-amber-500" },
-      { key: "NOT_INTERESTED", label: "Not Interested", count: o.notInterested, pct: pct(o.notInterested), color: "bg-rose-500" },
-      { key: "REPLIED_OTHER", label: "Replied (Other)", count: o.repliedOther, pct: pct(o.repliedOther), color: "bg-purple-500" },
+      {
+        key: "FORM_SUBMITTED",
+        label: "Converted (Submitted)",
+        count: o.formSubmitted,
+        pct: pct(o.formSubmitted),
+        color: "bg-emerald-600",
+      },
+      {
+        key: "INTERESTED_WARM",
+        label: "Interested · Warm",
+        count: o.interestedWarm,
+        pct: pct(o.interestedWarm),
+        color: "bg-sky-500",
+      },
+      {
+        key: "INTERESTED_DROPPED",
+        label: "Interested · Dropped",
+        count: o.interestedDropped,
+        pct: pct(o.interestedDropped),
+        color: "bg-amber-500",
+      },
+      {
+        key: "NOT_INTERESTED",
+        label: "Not Interested",
+        count: o.notInterested,
+        pct: pct(o.notInterested),
+        color: "bg-rose-500",
+      },
+      {
+        key: "REPLIED_OTHER",
+        label: "Replied (Other)",
+        count: o.repliedOther,
+        pct: pct(o.repliedOther),
+        color: "bg-purple-500",
+      },
       { key: "NO_REPLY", label: "No Reply", count: o.noReply, pct: pct(o.noReply), color: "bg-stone-400" },
       { key: "FAILED", label: "Failed", count: o.failed, pct: pct(o.failed), color: "bg-red-700" },
     ];
@@ -226,10 +270,7 @@ export default function CampaignAnalyticsPage() {
 
   const maxTimelineSent = useMemo(() => {
     if (!analytics?.timeline?.length) return 1;
-    return Math.max(
-      1,
-      ...analytics.timeline.map((t) => Math.max(t.sent, t.clicked, t.submitted))
-    );
+    return Math.max(1, ...analytics.timeline.map((t) => Math.max(t.sent, t.clicked, t.submitted)));
   }, [analytics]);
 
   if (loading && !analytics) {
@@ -253,8 +294,13 @@ export default function CampaignAnalyticsPage() {
     );
   }
 
-  const { campaign, funnel, outcomes, rates, timing } = analytics;
-  const exportHref = `/api/campaigns/${campaign.id}/export${filter !== "ALL" && filter !== "FAILED" ? `?outcome=${filter}` : filter === "FAILED" ? "?deliveryStatus=FAILED" : ""}`;
+  const { campaign, funnel, rates, timing } = analytics;
+  const deliveryFilter = ["FAILED", "ACCEPTED", "HELD", "UNCONFIRMED", "SKIPPED"].includes(filter);
+  const exportHref =
+    "/api/campaigns/" +
+    campaign.id +
+    "/export" +
+    (filter === "ALL" ? "" : "?" + (deliveryFilter ? "deliveryStatus" : "outcome") + "=" + filter);
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto">
@@ -282,28 +328,43 @@ export default function CampaignAnalyticsPage() {
               )}
             </div>
             <p className="text-xs text-stone-500 mt-1 flex items-center gap-2 flex-wrap">
-              <span className="font-mono bg-stone-100 dark:bg-stone-900 px-2 py-0.5 rounded">
-                {campaign.templateName}
-              </span>
+              <span className="font-mono bg-stone-100 dark:bg-stone-900 px-2 py-0.5 rounded">{campaign.templateName}</span>
               <span>Drop-off cutoff: {campaign.followUpDelayHours}h</span>
               {campaign.webhookUrl && <span>· Webhook connected</span>}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {campaign.status === "SENDING" && (
-              <Button variant="outline" size="sm" disabled={busyAction} onClick={() => void handleLifecycleAction("pause")} className="gap-1.5 rounded-xl">
+            {(campaign.status === "SENDING" || campaign.status === "SCHEDULED") && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busyAction}
+                onClick={() => void handleLifecycleAction("pause")}
+                className="gap-1.5 rounded-xl"
+              >
                 <Pause className="size-4" /> Pause
               </Button>
             )}
             {(campaign.status === "PAUSED" || (campaign.status === "DRAFT" && funnel.pending > 0)) && (
-              <Button size="sm" disabled={busyAction} onClick={() => void handleLifecycleAction("launch")} className="gap-1.5 rounded-xl bg-[#2D583F] hover:bg-[#234631] text-white">
-                <Play className="size-4" /> {campaign.status === "PAUSED" ? "Resume" : "Launch"}
+              <Button
+                size="sm"
+                disabled={busyAction || !campaign.live}
+                onClick={() => void handleLifecycleAction("launch")}
+                className="gap-1.5 rounded-xl bg-[#2D583F] hover:bg-[#234631] text-white"
+              >
+                <Play className="size-4" /> {campaign.wavePending ? "Release wave " + campaign.wave : "Finish wave review"}
               </Button>
             )}
             {funnel.failed > 0 && (
-              <Button variant="outline" size="sm" disabled={busyAction} onClick={() => void handleLifecycleAction("retry-failed")} className="gap-1.5 rounded-xl">
-                <RotateCcw className="size-4" /> Retry Failed ({funnel.failed})
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busyAction}
+                onClick={() => void handleLifecycleAction("retry-failed")}
+                className="gap-1.5 rounded-xl"
+              >
+                <RotateCcw className="size-4" /> Review temporary retries
               </Button>
             )}
             <Button variant="outline" size="sm" onClick={() => void refreshAll()} className="gap-1.5 rounded-xl">
@@ -318,10 +379,48 @@ export default function CampaignAnalyticsPage() {
         </div>
 
         {/* KPI Cards */}
+        <section className="rounded-2xl border border-stone-200 dark:border-stone-800 p-5 space-y-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {!campaign.live && <span className="text-amber-700">Live sending disabled</span>}
+            <h2 className="font-semibold">
+              Wave {campaign.wave} · {campaign.wavePending} pending
+            </h2>
+            <a className="underline underline-offset-4" href={"/api/campaigns/" + campaign.id + "/export?view=students"}>
+              Download student coverage
+            </a>
+          </div>
+          {campaign.pauseReason && (
+            <p role="status" className="text-amber-700 dark:text-amber-400">
+              {campaign.pauseReason}
+            </p>
+          )}
+          <p>
+            {campaign.health?.phone
+              ? "Phone quality " + campaign.health.phone + " · Estimated capacity " + campaign.health.remaining
+              : "Sender health unverified"}{" "}
+            {campaign.health?.checkedAt && " · " + formatDateTime(campaign.health.checkedAt)}
+          </p>
+          <p>
+            {funnel.outstanding} awaiting confirmation or dispatch · {funnel.accepted} accepted · {funnel.held} held ·{" "}
+            {funnel.unconfirmed} uncertain · {funnel.failed} failed · {funnel.skipped} skipped
+          </p>
+          <p>
+            {analytics.coverage.students} student records · {analytics.coverage.all} reached on every listed phone ·{" "}
+            {analytics.coverage.partial} partially reached · {analytics.coverage.none} without delivery confirmation
+          </p>
+          <p>
+            {funnel.flowQueued} Flows queued · {funnel.flowFailed} failed or uncertain
+          </p>
+          <p className="text-xs text-stone-500">
+            Completion means dispatch finished. Delivery counts include read receipts. Delivery rate uses all eligible
+            phones.
+          </p>
+        </section>
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Sent</span><Send className="size-3.5 text-stone-400" />
+              <span>Sent</span>
+              <Send className="size-3.5 text-stone-400" />
             </div>
             <p className="text-2xl font-bold mt-1">{funnel.sent}</p>
             <p className="text-[11px] text-stone-500">of {funnel.total}</p>
@@ -329,7 +428,8 @@ export default function CampaignAnalyticsPage() {
 
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Delivered</span><CheckCircle2 className="size-3.5 text-sky-500" />
+              <span>Delivered</span>
+              <CheckCircle2 className="size-3.5 text-sky-500" />
             </div>
             <p className="text-2xl font-bold mt-1">{funnel.delivered}</p>
             <p className="text-[11px] text-sky-600 dark:text-sky-400 font-medium">{rates.deliveryRate}% rate</p>
@@ -337,7 +437,8 @@ export default function CampaignAnalyticsPage() {
 
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Read</span><Eye className="size-3.5 text-indigo-500" />
+              <span>Read</span>
+              <Eye className="size-3.5 text-indigo-500" />
             </div>
             <p className="text-2xl font-bold mt-1">{funnel.read}</p>
             <p className="text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">{rates.readRate}% of delivered</p>
@@ -345,7 +446,8 @@ export default function CampaignAnalyticsPage() {
 
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Interested</span><MousePointerClick className="size-3.5 text-teal-600" />
+              <span>Interested</span>
+              <MousePointerClick className="size-3.5 text-teal-600" />
             </div>
             <p className="text-2xl font-bold mt-1">{funnel.interested}</p>
             <p className="text-[11px] text-teal-700 dark:text-teal-400 font-medium">{rates.interestRate}% rate</p>
@@ -353,7 +455,8 @@ export default function CampaignAnalyticsPage() {
 
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Form Filled</span><Workflow className="size-3.5 text-emerald-600" />
+              <span>Form Filled</span>
+              <Workflow className="size-3.5 text-emerald-600" />
             </div>
             <p className="text-2xl font-bold mt-1 text-emerald-700 dark:text-emerald-400">{funnel.formSubmitted}</p>
             <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
@@ -363,12 +466,11 @@ export default function CampaignAnalyticsPage() {
 
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
             <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Conversion</span><TrendingUp className="size-3.5 text-[#2D583F]" />
+              <span>Conversion</span>
+              <TrendingUp className="size-3.5 text-[#2D583F]" />
             </div>
             <p className="text-2xl font-bold mt-1 text-[#2D583F] dark:text-[#8EAE95]">{rates.overallConversionRate}%</p>
-            <p className="text-[11px] text-stone-500">
-              Med click: {formatDuration(timing.medianTimeToClickSec)}
-            </p>
+            <p className="text-[11px] text-stone-500">Med click: {formatDuration(timing.medianTimeToClickSec)}</p>
           </div>
         </div>
 
@@ -378,9 +480,7 @@ export default function CampaignAnalyticsPage() {
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="font-semibold text-sm">Conversion Funnel (Cumulative)</h2>
-              <span className="text-[11px] text-stone-500">
-                Med submit: {formatDuration(timing.medianTimeToSubmitSec)}
-              </span>
+              <span className="text-[11px] text-stone-500">Med submit: {formatDuration(timing.medianTimeToSubmitSec)}</span>
             </div>
             <div className="space-y-3">
               {[
@@ -392,7 +492,8 @@ export default function CampaignAnalyticsPage() {
                 { label: "Enquiry Flow Sent", count: funnel.flowSent, color: "bg-blue-600" },
                 { label: "Enquiry Form Submitted", count: funnel.formSubmitted, color: "bg-emerald-600" },
               ].map((row) => {
-                const widthPct = funnel.total > 0 ? Math.max(row.count > 0 ? 3 : 0, Math.round((row.count / funnel.total) * 100)) : 0;
+                const widthPct =
+                  funnel.total > 0 ? Math.max(row.count > 0 ? 3 : 0, Math.round((row.count / funnel.total) * 100)) : 0;
                 const share = funnel.total > 0 ? Math.round((row.count / funnel.total) * 1000) / 10 : 0;
                 return (
                   <div key={row.label} className="space-y-1">
@@ -403,7 +504,10 @@ export default function CampaignAnalyticsPage() {
                       </span>
                     </div>
                     <div className="h-2.5 rounded-full bg-stone-100 dark:bg-stone-800 overflow-hidden">
-                      <div className={`h-full rounded-full transition-all duration-300 ${row.color}`} style={{ width: `${widthPct}%` }} />
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${row.color}`}
+                        style={{ width: `${widthPct}%` }}
+                      />
                     </div>
                   </div>
                 );
@@ -424,7 +528,7 @@ export default function CampaignAnalyticsPage() {
                       style={{ width: `${seg.pct}%` }}
                       title={`${seg.label}: ${seg.count} (${seg.pct}%)`}
                     />
-                  )
+                  ),
               )}
             </div>
             <div className="grid grid-cols-2 gap-2.5">
@@ -449,7 +553,9 @@ export default function CampaignAnalyticsPage() {
               ))}
             </div>
             <p className="text-[11px] text-stone-500 leading-relaxed">
-              Note: Static WhatsApp Flows report form <strong>submissions</strong> (not form opens). Leads who tapped &ldquo;Interested&rdquo; and received the Flow without submitting are tracked as <em>Warm</em> (&lt;{campaign.followUpDelayHours}h) or <em>Dropped</em> ({campaign.followUpDelayHours}h+).
+              Note: Static WhatsApp Flows report form <strong>submissions</strong> (not form opens). Leads who tapped
+              &ldquo;Interested&rdquo; and received the Flow without submitting are tracked as <em>Warm</em> (&lt;
+              {campaign.followUpDelayHours}h) or <em>Dropped</em> ({campaign.followUpDelayHours}h+).
             </p>
           </div>
         </div>
@@ -466,7 +572,10 @@ export default function CampaignAnalyticsPage() {
             ) : (
               <div className="space-y-2.5">
                 {analytics.buttonBreakdown.map((b) => (
-                  <div key={b.label} className="flex items-center justify-between p-2.5 rounded-xl bg-stone-50 dark:bg-stone-900/60 text-xs">
+                  <div
+                    key={b.label}
+                    className="flex items-center justify-between p-2.5 rounded-xl bg-stone-50 dark:bg-stone-900/60 text-xs"
+                  >
                     <span className="font-medium">&ldquo;{b.label}&rdquo;</span>
                     <span className="font-mono font-semibold">
                       {b.count} <span className="text-stone-400 font-normal">({b.percentage}%)</span>
@@ -503,24 +612,41 @@ export default function CampaignAnalyticsPage() {
                   const hClick = Math.round((t.clicked / maxTimelineSent) * 100);
                   const hSub = Math.round((t.submitted / maxTimelineSent) * 100);
                   return (
-                    <div key={t.bucket} className="flex flex-col items-center gap-1 min-w-[28px]" title={`${new Date(t.bucket).toLocaleString()} — Sent: ${t.sent}, Clicked: ${t.clicked}, Submitted: ${t.submitted}`}>
+                    <div
+                      key={t.bucket}
+                      className="flex flex-col items-center gap-1 min-w-[28px]"
+                      title={`${new Date(t.bucket).toLocaleString()} — Sent: ${t.sent}, Clicked: ${t.clicked}, Submitted: ${t.submitted}`}
+                    >
                       <div className="flex items-end gap-0.5 h-28">
-                        <div className="w-2 rounded-t bg-stone-400/70" style={{ height: `${Math.max(t.sent ? 6 : 0, hSent)}%` }} />
-                        <div className="w-2 rounded-t bg-sky-500" style={{ height: `${Math.max(t.clicked ? 6 : 0, hClick)}%` }} />
-                        <div className="w-2 rounded-t bg-emerald-600" style={{ height: `${Math.max(t.submitted ? 6 : 0, hSub)}%` }} />
+                        <div
+                          className="w-2 rounded-t bg-stone-400/70"
+                          style={{ height: `${Math.max(t.sent ? 6 : 0, hSent)}%` }}
+                        />
+                        <div
+                          className="w-2 rounded-t bg-sky-500"
+                          style={{ height: `${Math.max(t.clicked ? 6 : 0, hClick)}%` }}
+                        />
+                        <div
+                          className="w-2 rounded-t bg-emerald-600"
+                          style={{ height: `${Math.max(t.submitted ? 6 : 0, hSub)}%` }}
+                        />
                       </div>
-                      <span className="text-[9px] text-stone-400 font-mono">
-                        {new Date(t.bucket).getHours()}:00
-                      </span>
+                      <span className="text-[9px] text-stone-400 font-mono">{new Date(t.bucket).getHours()}:00</span>
                     </div>
                   );
                 })}
               </div>
             )}
             <div className="flex items-center gap-4 text-[11px] text-stone-500">
-              <span className="flex items-center gap-1"><span className="size-2 rounded-full bg-stone-400" /> Sent</span>
-              <span className="flex items-center gap-1"><span className="size-2 rounded-full bg-sky-500" /> Clicked</span>
-              <span className="flex items-center gap-1"><span className="size-2 rounded-full bg-emerald-600" /> Submitted</span>
+              <span className="flex items-center gap-1">
+                <span className="size-2 rounded-full bg-stone-400" /> Sent
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="size-2 rounded-full bg-sky-500" /> Clicked
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="size-2 rounded-full bg-emerald-600" /> Submitted
+              </span>
             </div>
           </div>
         </div>
@@ -599,6 +725,9 @@ export default function CampaignAnalyticsPage() {
                           <span className="font-mono text-[11px] font-medium flex items-center gap-1">
                             {r.deliveryStatus === "FAILED" && <XCircle className="size-3.5 text-red-500" />}
                             {r.deliveryStatus}
+                            <span className="text-xs">
+                              W{r.wave} / B{r.batch} · {r.attempts} attempts {r.flowStatus && " · Flow " + r.flowStatus}
+                            </span>
                           </span>
                           {r.errorMessage && (
                             <p className="text-[10px] text-red-600 max-w-[180px] truncate" title={r.errorMessage}>
@@ -611,9 +740,7 @@ export default function CampaignAnalyticsPage() {
                             {outBadge.label}
                           </Badge>
                           {r.clickedButton && (
-                            <p className="text-[10px] text-stone-500 mt-1">
-                              Button: &ldquo;{r.clickedButton}&rdquo;
-                            </p>
+                            <p className="text-[10px] text-stone-500 mt-1">Button: &ldquo;{r.clickedButton}&rdquo;</p>
                           )}
                         </td>
                         <td className="p-3 max-w-[200px]">
@@ -718,6 +845,35 @@ export default function CampaignAnalyticsPage() {
 
           {selectedLead && (
             <div className="space-y-4">
+              <div className="space-y-1 text-xs break-all">
+                <p>{selectedLead.links?.map((l) => l.studentId + " (" + l.role + ")").join(", ")}</p>
+                <p>
+                  Template ID {selectedLead.outboundMessageId || "Pending"} · Flow ID{" "}
+                  {selectedLead.flowMessageId || "Pending"}
+                </p>
+                <p>
+                  Decision {selectedLead.decision || "No decision"} · Flow {selectedLead.flowStatus || "None"}
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    if (!window.confirm("Record this phone as opted out across your campaigns?")) return;
+                    const res = await fetch(
+                      "/api/campaigns/" + campaign.id + "/recipients/" + selectedLead.id + "/suppress",
+                      { method: "POST" },
+                    );
+                    if (!res.ok) {
+                      toast("Could not record opt-out", "error");
+                      return;
+                    }
+                    setSelectedLead(null);
+                    void refreshAll();
+                  }}
+                >
+                  Record opt-out
+                </Button>
+              </div>
               {selectedLead.flowSubmission?.responseData && (
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/20 p-3.5 space-y-2">
                   <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
@@ -753,9 +909,7 @@ export default function CampaignAnalyticsPage() {
                         <span className="absolute -left-[21px] top-1 size-2.5 rounded-full bg-[#2D583F]" />
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold">{ev.eventType.replace(/_/g, " ")}</span>
-                          <span className="text-[10px] text-stone-500 font-mono">
-                            {formatDateTime(ev.occurredAt)}
-                          </span>
+                          <span className="text-[10px] text-stone-500 font-mono">{formatDateTime(ev.occurredAt)}</span>
                         </div>
                         {ev.payload && Object.keys(ev.payload).length > 0 && (
                           <pre className="mt-1 p-2 rounded-lg bg-stone-100 dark:bg-stone-900 text-[10px] overflow-x-auto">

