@@ -179,13 +179,20 @@ function normalizeRecipientsInput(recipients, templateSnapshot, variableMapping)
     return { valid, invalid };
 }
 
+const NEGATIVE_BUTTON_LABELS = new Set(['not interested', 'not now', 'no', 'stop', 'unsubscribe']);
+
 async function validateFlow(userId, rules, strict, template) {
     if (!strict) return null;
     const active = rules.filter((r) => r.isActive);
     const buttons = template.components?.find((c) => c.type === 'BUTTONS')?.buttons || [];
-    for (const label of ['interested', 'not interested']) {
-        if (!buttons.some((b) => b.type === 'QUICK_REPLY' && normalizeButton(b.text) === label))
-            return 'Choose a template with Interested and Not Interested quick replies.';
+    const hasInterestedBtn = buttons.some(
+        (b) => b.type === 'QUICK_REPLY' && normalizeButton(b.text) === 'interested',
+    );
+    const hasNegativeBtn = buttons.some(
+        (b) => b.type === 'QUICK_REPLY' && NEGATIVE_BUTTON_LABELS.has(normalizeButton(b.text)),
+    );
+    if (!hasInterestedBtn || !hasNegativeBtn) {
+        return 'Choose a template with Interested and a decline quick reply (e.g. Not Interested or Not Now).';
     }
     const positive = active.find(
         (r) =>
@@ -197,12 +204,12 @@ async function validateFlow(userId, rules, strict, template) {
     const negative = active.find(
         (r) =>
             r.triggerType === 'BUTTON_CLICK' &&
-            normalizeButton(r.triggerValue) === 'not interested' &&
+            NEGATIVE_BUTTON_LABELS.has(normalizeButton(r.triggerValue)) &&
             r.outcomeLabel === 'NOT_INTERESTED' &&
             r.actionType === 'NO_ACTION',
     );
     if (active.length !== 2 || !positive || !negative || !UUID_RE.test(positive.actionConfig?.flowId))
-        return 'Select a published Flow for Interested. Not Interested must be tracking only.';
+        return 'Select a published Flow for Interested. The decline button must be tracking only.';
     const flow = await prisma.whatsAppFlow.findFirst({
         where: { id: positive.actionConfig.flowId, userId, status: 'PUBLISHED', metaFlowId: { not: null } },
     });

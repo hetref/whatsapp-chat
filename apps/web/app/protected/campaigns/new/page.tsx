@@ -239,6 +239,15 @@ export default function NewCampaignPage() {
     setHeaderVarMap({});
     setBodyVarMap({});
 
+    const tplButtons =
+      tpl.components?.find((c) => c.type?.toUpperCase() === "BUTTONS")?.buttons ||
+      tpl.formatted_components?.buttons ||
+      [];
+    const negLabels = new Set(["not interested", "not now", "no", "stop", "unsubscribe"]);
+    const declineBtn = tplButtons.find(
+      (b) => b.type === "QUICK_REPLY" && negLabels.has(normalizeButton(b.text)),
+    );
+
     setRules([
       {
         priority: 0,
@@ -252,7 +261,7 @@ export default function NewCampaignPage() {
       {
         priority: 1,
         triggerType: "BUTTON_CLICK",
-        triggerValue: "Not Interested",
+        triggerValue: declineBtn?.text || "Not Interested",
         outcomeLabel: "NOT_INTERESTED",
         actionType: "NO_ACTION",
         actionConfig: {},
@@ -398,12 +407,15 @@ export default function NewCampaignPage() {
         toast("Select an approved WhatsApp template.", "warning");
         return false;
       }
-      if (
-        !["interested", "not interested"].every((v) =>
-          templateMeta.buttons.some((b) => b.type === "QUICK_REPLY" && normalizeButton(b.text) === v),
-        )
-      ) {
-        toast("Select a template with Interested and Not Interested quick replies.", "warning");
+      const negLabels = new Set(["not interested", "not now", "no", "stop", "unsubscribe"]);
+      const hasInterested = templateMeta.buttons.some(
+        (b) => b.type === "QUICK_REPLY" && normalizeButton(b.text) === "interested",
+      );
+      const hasDecline = templateMeta.buttons.some(
+        (b) => b.type === "QUICK_REPLY" && negLabels.has(normalizeButton(b.text)),
+      );
+      if (!hasInterested || !hasDecline) {
+        toast("Select a template with Interested and a decline quick reply (e.g. Not Interested or Not Now).", "warning");
         return false;
       }
       if (templateMeta.requiresMedia && !mediaUrl.trim() && !mediaId.trim()) {
