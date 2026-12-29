@@ -73,9 +73,12 @@ export function workbookAudience(phones: unknown[][], links: unknown[][], summar
     const eligible = p[11] === "Unsent" && !p[12];
     if (eligible && p[5] === "Verified" && p[6] && p[7] !== "Blocked" && (Number(p[4]) === 1 || p[7] === "Confirmed"))
       eligiblePhones.add(key);
+    const rawStudentName = Number(p[4]) > 1 ? "" : String(link[3] ?? "").trim();
+    const studentName = /^(?:n\/?a|-)$/i.test(rawStudentName) ? "" : rawStudentName;
     rows.push({
       phone_number: String(p[1]),
       student_id: String(link[2]),
+      student_name: studentName,
       school: String(link[4] || ""),
       recipient_id: key,
       contact_role: String(link[5]),

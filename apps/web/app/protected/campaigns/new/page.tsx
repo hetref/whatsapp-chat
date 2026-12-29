@@ -336,7 +336,11 @@ export default function NewCampaignPage() {
       setCsvHeaders(headers);
       setRawCsvRows(rows);
       setNameColumn(headers.find((h) => /parent.*name|contact.*name/i.test(h)) || "");
-      setBodyVarMap({});
+      setBodyVarMap(
+        headers.includes("student_name") && templateMeta?.bodyVars.includes("1")
+          ? { "1": "student_name" }
+          : {},
+      );
       setHeaderVarMap({});
       setBodyFallbacks({});
       setHeaderFallbacks({});
@@ -432,6 +436,26 @@ export default function NewCampaignPage() {
       const unmapped = templateMeta.bodyVars.filter((v) => !bodyVarMap[v] && !bodyFallbacks[v]);
       if (unmapped.length > 0) {
         toast(`Map variable(s) {{${unmapped.join("}}, {{")}}} or set a fallback value.`, "warning");
+        return false;
+      }
+      const needsFallback = templateMeta.bodyVars.filter((v) => {
+        const source = bodyVarMap[v];
+        if (!source || source.startsWith("__static__:") || bodyFallbacks[v]?.trim()) return false;
+        return validAudience.some((r) => {
+          const val =
+            source === "__contact_name__"
+              ? r.contactName
+              : source === "__phone_number__"
+                ? r.phoneNumber
+                : r.customFields[source];
+          return !String(val || "").trim();
+        });
+      });
+      if (needsFallback.length > 0) {
+        toast(
+          `Add a neutral fallback (e.g. "your child") for {{${needsFallback.join("}}, {{")}}} to cover shared or blank rows.`,
+          "warning",
+        );
         return false;
       }
       return true;

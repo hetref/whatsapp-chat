@@ -32,9 +32,35 @@ test('workbook selection, cap, held phones and mismatched IDs',()=>{
   const links=[['Phone ID','Mobile','Student ID'],...phones.slice(1).map(([key,phone],i)=>[key,phone,'S'+i,'Private','School','Main','B2'])];
   const selected=workbookAudience(phones,links,summary);
   assert.equal(selected.length,2);
+  assert.equal(selected[0].student_name,'Private');
   assert.equal(expandAudience(selected,'phone_number','','').people.filter(p=>p.evidence).length,1);
   phones[3][11]='Unsent';
   assert.throws(()=>workbookAudience(phones,links,summary),/cap/);
   links[1][1]='9000000009';
   assert.throws(()=>workbookAudience(phones,links),/agree/);
+});
+
+test('workbook imports student_name, blanks NA placeholders, and strips shared phone names',()=>{
+  const phones=[
+    ['Phone ID','Mobile','School','Role','Students','Consent','Evidence ref','Link review'],
+    ['P1','+919000000001','School','Main',1,'Verified','ref1','Single'],
+    ['P2','+919000000002','School','Main',1,'Verified','ref2','Single'],
+    ['P3','+919000000003','School','Main',2,'Verified','ref3','Confirmed'],
+  ];
+  const links=[
+    ['Phone ID','Mobile','Student ID','Student name','School','Role','Source'],
+    ['P1','+919000000001','S1','Aruhina Mondal','School','Main','B2'],
+    ['P2','+919000000002','S2','NA','School','Main','B3'],
+    ['P3','+919000000003','S3','First Child','School','Main','B4'],
+    ['P3','+919000000003','S4','Second Child','School','Main','B5'],
+  ];
+  const rows=workbookAudience(phones,links);
+  assert.equal(rows[0].student_name,'Aruhina Mondal');
+  assert.equal(rows[1].student_name,'');
+  assert.equal(rows[2].student_name,'');
+  assert.equal(rows[3].student_name,'');
+  const expanded=expandAudience(rows,'phone_number','','').people;
+  assert.equal(expanded.find(p=>p.phoneNumber==='919000000001').customFields.student_name,'Aruhina Mondal');
+  assert.equal(expanded.find(p=>p.phoneNumber==='919000000002').customFields.student_name,'');
+  assert.equal(expanded.find(p=>p.phoneNumber==='919000000003').customFields.student_name,undefined);
 });
