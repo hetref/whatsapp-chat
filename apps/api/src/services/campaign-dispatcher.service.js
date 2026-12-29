@@ -96,7 +96,12 @@ export async function inspectHealth(c, s) {
         const remaining = Math.min(limit - used, Number(process.env.CAMPAIGN_CAPACITY_24H || limit) - used);
         if (!(remaining > 0)) return fail('Rolling capacity exhausted or unavailable.');
         const stalled = await prisma.campaignInbox.count({
-            where: { senderId: s.phoneNumberId, done: false, createdAt: { lt: new Date(Date.now() - 120000) } },
+            where: {
+                senderId: s.phoneNumberId,
+                done: false,
+                createdAt: { lt: new Date(Date.now() - 120000) },
+                OR: [{ error: null }, { error: { not: 'Unmatched' } }],
+            },
         });
         if (stalled) return fail('Webhook processing is behind. Check the worker.');
         const missing = await prisma.campaignAttempt.count({
@@ -275,7 +280,7 @@ export async function drainInbox() {
             error = String(e.message).slice(0, 250);
         }
         const staleUnmatched =
-            error === 'Unmatched' && Date.now() - item.createdAt.getTime() > 300000;
+            error === 'Unmatched' && Date.now() - item.createdAt.getTime() > 120000;
         const done =
             !error ||
             staleUnmatched ||
