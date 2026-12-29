@@ -94,6 +94,7 @@ export default function CampaignAnalyticsPage() {
   const [selectedLead, setSelectedLead] = useState<CampaignRecipientItem | null>(null);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dispatchingRef = useRef(false);
 
   const loadAnalytics = useCallback(async () => {
     try {
@@ -136,15 +137,44 @@ export default function CampaignAnalyticsPage() {
     void refreshAll();
   }, [refreshAll]);
 
+  const triggerDispatch = useCallback(async () => {
+    if (dispatchingRef.current) return;
+    dispatchingRef.current = true;
+    try {
+      const res = await fetch(`/api/campaigns/${campaignId}/dispatch`, { method: "POST" });
+      if (res.ok) {
+        await Promise.all([loadAnalytics(), loadRecipients()]);
+      }
+    } catch {
+      // ignore background poll errors; next poll will retry
+    } finally {
+      dispatchingRef.current = false;
+    }
+  }, [campaignId, loadAnalytics, loadRecipients]);
+
+  const needsDispatch = Boolean(
+    analytics?.campaign.live &&
+      (analytics.campaign.status === "SENDING" || (analytics.funnel?.flowQueued ?? 0) > 0),
+  );
+
   useEffect(() => {
+    if (!needsDispatch || document.hidden) return;
+    void triggerDispatch();
+  }, [needsDispatch, triggerDispatch]);
+
+  useEffect(() => {
+    const intervalMs = needsDispatch ? 8000 : 15000;
     const timer = setInterval(() => {
-      if (!document.hidden) {
+      if (document.hidden) return;
+      if (needsDispatch) {
+        void triggerDispatch();
+      } else {
         void loadAnalytics();
         void loadRecipients();
       }
-    }, 15000);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [loadAnalytics, loadRecipients]);
+  }, [needsDispatch, triggerDispatch, loadAnalytics, loadRecipients]);
 
   // Live Upstash Realtime updates (throttled so burst sends don't hammer the API)
   const { status: realtimeStatus } = useCampaignRealtime({

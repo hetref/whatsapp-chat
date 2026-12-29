@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { normalizeButton, prepareAudience, placement } from '@repo/db/campaign';
 import { resolveBetterAuthSession } from '../middleware/better-auth.js';
 import { suppressPhone } from '../services/campaign-engine.service.js';
-import { liveEnabled, inspectHealth, retryable } from '../services/campaign-dispatcher.service.js';
+import { liveEnabled, inspectHealth, retryable, drainInbox, runCampaignBurst } from '../services/campaign-dispatcher.service.js';
 import {
     getCampaignAnalytics,
     getCampaignSummaryStats,
@@ -449,11 +449,23 @@ router.post('/', async (req, res, next) => {
             { timeout: 30000 },
         );
 
+        let latestCampaign = campaign;
+        if (initialStatus === 'SENDING') {
+            try {
+                const afterBurst = await runCampaignBurst(campaign.id, { maxMs: 9000 });
+                if (afterBurst) {
+                    latestCampaign = { ...campaign, ...afterBurst };
+                }
+            } catch (dispatchErr) {
+                console.error('[Campaign POST] Initial dispatch failed:', dispatchErr?.message || dispatchErr);
+            }
+        }
+
         const statsMap = await getCampaignSummaryStats([campaign.id]);
         res.status(201).json({
             success: true,
             data: {
-                ...campaign,
+                ...latestCampaign,
                 stats: statsMap.get(campaign.id),
                 recipientsSummary: {
                     imported: validRecipients.length,
@@ -695,6 +707,7 @@ router.post('/:id/launch', async (req, res, next) => {
         const issue = await validateFlow(userId, campaign.rules, campaign.interestOnly, campaign.templateSnapshot);
         if (issue) return res.status(400).json({ error: issue });
         const settings = await prisma.userSettings.findUnique({ where: { id: userId } });
+        await drainInbox().catch((e) => console.error('[Campaign Launch] drainInbox failed:', e.message));
         const health = await inspectHealth(campaign, settings);
         if (!health.ok) return res.status(409).json({ error: health.reason });
         const pending = await prisma.campaignRecipient.count({
@@ -724,7 +737,49 @@ router.post('/:id/launch', async (req, res, next) => {
             },
         });
         if (!changed.count) return res.sendStatus(409);
-        res.json({ success: true, pending });
+        const afterBurst = await runCampaignBurst(campaign.id, { maxMs: 9000 }).catch((e) => {
+            console.error('[Campaign Launch] dispatch failed:', e.message);
+            return null;
+        });
+        res.json({
+            success: true,
+            pending,
+            status: afterBurst?.status || 'SENDING',
+            pauseReason: afterBurst?.pauseReason || null,
+            health: afterBurst?.health || health,
+        });
+    } catch (err) {
+        next(err);
+    }
+});
+
+// POST /api/campaigns/:id/dispatch — Advance pending template/flow queue on serverless deployments
+router.post('/:id/dispatch', async (req, res, next) => {
+    try {
+        const userId = getUserId(req, res);
+        if (!userId) return;
+        const { id } = req.params;
+        if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid campaign ID' });
+        if (!liveEnabled()) return res.status(409).json({ error: 'Live campaign dispatch is disabled.' });
+
+        const campaign = await prisma.campaign.findFirst({ where: { id, userId }, select: { id: true } });
+        if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
+
+        const updated = await runCampaignBurst(id, { maxMs: 8000 });
+        const [pending, queuedFlows] = await Promise.all([
+            prisma.campaignRecipient.count({ where: { campaignId: id, deliveryStatus: 'PENDING' } }),
+            prisma.campaignRecipient.count({ where: { campaignId: id, flowStatus: 'QUEUED' } }),
+        ]);
+
+        res.json({
+            success: true,
+            status: updated?.status || null,
+            pauseReason: updated?.pauseReason || null,
+            health: updated?.health || null,
+            nextRunAt: updated?.nextRunAt || null,
+            pending,
+            queuedFlows,
+        });
     } catch (err) {
         next(err);
     }

@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { checkSubscriptionActive } from "@/lib/plan-limits";
 import { getOrCreateUser } from "@/lib/user-sync";
 import { recordFlowSubmissionAndNotify } from "@/lib/flows/flow-submission-webhook";
+import { triggerCampaignTick } from "@/lib/campaigns/trigger-tick";
 
 import { publishChatMessageEvent, publishChatReactionEvent } from "@/lib/realtime";
 import {
@@ -88,6 +89,7 @@ export async function POST(request: NextRequest) {
     const body = JSON.parse(raw);
     const entries = Array.isArray(body?.entry) ? body.entry : [];
     if (entries.length === 0) return new NextResponse("OK", { status: 200 });
+    let hadCampaignEvents = false;
 
     for (const entry of entries) {
       const wabaId = entry?.id ? String(entry.id) : null;
@@ -102,6 +104,9 @@ export async function POST(request: NextRequest) {
 
         // Handle status updates
         const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+        if (statuses.length > 0 || messages.length > 0) {
+          hadCampaignEvents = true;
+        }
         for (const s of statuses) {
           await processStatusUpdate(s);
         }
@@ -391,6 +396,10 @@ export async function POST(request: NextRequest) {
           }
         }
       }
+    }
+
+    if (hadCampaignEvents) {
+      await triggerCampaignTick();
     }
 
     return new NextResponse("OK", { status: 200 });

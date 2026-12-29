@@ -1,10 +1,11 @@
 import { captureCampaignEvents } from '@repo/db/campaign-inbox';
 import { Router } from 'express';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { prisma } from '@repo/db';
 import { chatEventBus } from '../services/event-bus.service.js';
 import { sendFlowSubmissionEmail } from '../services/email.service.js';
 import { notifyNewIncomingMessage, notifyNewIncomingReaction } from '../services/push.service.js';
+import { campaignTick } from '../services/campaign-dispatcher.service.js';
 import {
     parseCampaignFlowToken,
 } from '../services/campaign-engine.service.js';
@@ -758,12 +759,48 @@ async function handleWebhookPost(req, res, pathToken = null) {
             }
         }
 
+        await campaignTick().catch((err) => {
+            console.warn('[API Webhook POST] campaignTick warning:', err?.message || err);
+        });
+
         return res.status(200).send('OK');
     } catch (error) {
         console.error('[API Webhook POST] Error processing webhook:', error);
         return res.status(500).send('Internal Server Error');
     }
 }
+
+function verifyCampaignTickSignature(rawBytes, signatureHeader) {
+    if (!rawBytes || !signatureHeader) return false;
+    const secrets = [
+        process.env.CAMPAIGN_INTERNAL_SECRET,
+        process.env.META_APP_SECRET,
+        process.env.WHATSAPP_APP_SECRET,
+    ].filter((v) => typeof v === 'string' && v.trim().length > 0);
+    if (!secrets.length) return false;
+    const actual = Buffer.from(String(signatureHeader));
+    for (const secret of secrets) {
+        const expected = Buffer.from('sha256=' + createHmac('sha256', secret).update(rawBytes).digest('hex'));
+        if (actual.length === expected.length && timingSafeEqual(expected, actual)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Signed internal campaign inbox drain & queue tick (for serverless webhooks)
+router.post('/campaign-tick', async (req, res) => {
+    try {
+        if (!verifyCampaignTickSignature(req.webhookBytes, req.get('x-campaign-tick-signature'))) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        await campaignTick();
+        return res.json({ ok: true });
+    } catch (error) {
+        console.error('[API Webhook campaign-tick] Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+});
 
 // Verification Handshake
 router.get('/', (req, res) => handleVerification(req, res));

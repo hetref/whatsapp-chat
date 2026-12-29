@@ -8,6 +8,7 @@ import {
   formatFlowReplyForChat,
   recordFlowSubmissionAndNotify,
 } from '@/lib/flows/flow-submission-webhook';
+import { triggerCampaignTick } from '@/lib/campaigns/trigger-tick';
 
 import {
   publishChatMessageEvent,
@@ -506,6 +507,7 @@ export async function POST(
     });
 
     const entries = Array.isArray(body?.entry) ? body.entry : [];
+    let hadCampaignEvents = false;
 
     for (const entry of entries) {
       const changes = Array.isArray(entry?.changes) ? entry.changes : [];
@@ -520,6 +522,9 @@ export async function POST(
 
         // Process status updates (sent, delivered, read, failed)
         const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+        if (statuses.length > 0 || messages.length > 0) {
+          hadCampaignEvents = true;
+        }
         if (statuses.length > 0) {
           for (const s of statuses) {
             await processStatusUpdate(s);
@@ -822,6 +827,10 @@ export async function POST(
           }
         }
       }
+    }
+
+    if (hadCampaignEvents) {
+      await triggerCampaignTick();
     }
 
     return new NextResponse('OK', { status: 200 });

@@ -54,11 +54,12 @@ export async function inspectHealth(c, s) {
         );
         if (phone.status !== 'CONNECTED' || phone.quality_rating !== 'GREEN')
             return fail('Phone quality or connection needs review.');
+        const templateQuality = String(tpl?.quality_score?.score || tpl?.quality_score || 'UNKNOWN').toUpperCase();
         if (
             !tpl ||
             tpl.status !== 'APPROVED' ||
             tpl.category !== c.templateCategory ||
-            !['GREEN', 'HIGH'].includes(tpl.quality_score?.score || tpl.quality_score)
+            !['GREEN', 'HIGH', 'UNKNOWN'].includes(templateQuality)
         )
             return fail('Template approval, language, category or quality needs review.');
         const tier = waba.whatsapp_business_manager_messaging_limit;
@@ -114,6 +115,7 @@ export async function inspectHealth(c, s) {
             ok: true,
             phone: phone.quality_rating,
             template: tpl.status,
+            templateQuality,
             tier,
             remaining,
             checkedAt: new Date().toISOString(),
@@ -272,7 +274,12 @@ export async function drainInbox() {
         } catch (e) {
             error = String(e.message).slice(0, 250);
         }
-        const done = !error || (error === 'Unmatched' ? item.tries >= 4 : item.tries >= 12);
+        const staleUnmatched =
+            error === 'Unmatched' && Date.now() - item.createdAt.getTime() > 300000;
+        const done =
+            !error ||
+            staleUnmatched ||
+            (error === 'Unmatched' ? item.tries >= 4 : item.tries >= 12);
         await prisma.campaignInbox.update({
             where: { key: item.key },
             data: {
@@ -700,6 +707,58 @@ export async function campaignTick() {
         busy = false;
     }
 }
+export async function runCampaignBurst(id, { maxMs = 9000, maxSteps = 20, transport = realTransport } = {}) {
+    if (transport === realTransport && !liveEnabled()) {
+        return prisma.campaign.findUnique({ where: { id } });
+    }
+    const deadline = Date.now() + Math.max(1000, maxMs);
+    await drainInbox().catch((e) => console.error('Campaign drainInbox failed:', e.message));
+
+    for (let step = 0; step < maxSteps; step++) {
+        await processCampaignQueue(id, transport);
+        const current = await prisma.campaign.findUnique({
+            where: { id },
+            select: { status: true, nextRunAt: true, pauseReason: true },
+        });
+        if (!current) break;
+
+        const now = Date.now();
+        const dueFlow = canFollow(current)
+            ? await prisma.campaignRecipient.findFirst({
+                  where: { campaignId: id, flowStatus: 'QUEUED' },
+                  orderBy: { flowDueAt: 'asc' },
+                  select: { flowDueAt: true },
+              })
+            : null;
+
+        let nextWake = null;
+        if (dueFlow?.flowDueAt) nextWake = dueFlow.flowDueAt.getTime();
+        if (current.status === 'SENDING') {
+            const hasPending = await prisma.campaignRecipient.count({
+                where: { campaignId: id, deliveryStatus: 'PENDING' },
+            });
+            if (hasPending) {
+                const runAt = current.nextRunAt ? current.nextRunAt.getTime() : now;
+                nextWake = nextWake === null ? runAt : Math.min(nextWake, runAt);
+            } else if (nextWake === null) {
+                // One more pass lets processCampaignQueue transition SENDING -> PAUSED (next wave) or COMPLETED
+                nextWake = now;
+            }
+        }
+
+        if (nextWake === null) break;
+        const waitMs = nextWake - now;
+        if (waitMs > 0) {
+            if (now + waitMs + 500 >= deadline) break;
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+        } else if (Date.now() + 500 >= deadline) {
+            break;
+        }
+    }
+
+    return prisma.campaign.findUnique({ where: { id } });
+}
+
 export function startCampaignDispatcher() {
     if (!timer)
         timer = setInterval(() => campaignTick().catch((e) => console.error('Campaign worker:', e.message)), 1000);
