@@ -19,7 +19,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 router.use(async (req, res, next) => {
     try {
         const session = req.betterAuthSession || (await resolveBetterAuthSession(req));
-        if (!session) return res.sendStatus(401);
+        if (!session) return res.status(401).json({ error: 'Unauthorized' });
         req.campaignOwner = session.userId;
         next();
     } catch (err) {

@@ -30,6 +30,6 @@ Only confirmed temporary template rejections without a provider ID can be requeu
 
 ## Offline verification
 
-Use only a disposable PostgreSQL instance for the integration test. Its URL must match postgresql://testuser@127.0.0.1:PORT/wachat_test with both DATABASE_URL and CAMPAIGN_TEST_DATABASE set to that same value. Apply the schema only to that instance. Set CAMPAIGN_SCALE_TEST to 1 for the full-size synthetic cohort. The integration test injects an in-memory transport, disables live dispatch and blocks external fetch. It advances persisted times for the scale run. It never needs real account settings.
+Use only a disposable PostgreSQL instance for the integration test. Its URL must match postgresql://testuser@127.0.0.1:5433/wachat_test with both DATABASE_URL and CAMPAIGN_TEST_DATABASE set to that same value. Apply the schema only to that instance. Set CAMPAIGN_SCALE_TEST to 1 for the full-size synthetic cohort. The integration test injects an in-memory transport, disables live dispatch and blocks external fetch. It advances persisted times for the scale run. It never needs real account settings.
 
 Run the API tests with node --test apps/api/tests/*.test.js and the importer tests with node --experimental-strip-types --test apps/web/tests/campaign-audience.test.mjs on Node 22. Run the web type check and lint separately. No real sender, private roster, or external notification service is needed.

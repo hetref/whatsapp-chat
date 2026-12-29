@@ -106,7 +106,7 @@ export async function resolveBetterAuthSession(req) {
         },
     });
 
-    if (!session || session.expiresAt <= new Date() || !session.user?.isActive) {
+    if (!session || session.expiresAt <= new Date() || !session.user) {
         return null;
     }
 

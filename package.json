@@ -2,6 +2,9 @@
     "name": "whatsapp-monorepo",
     "private": true,
     "packageManager": "npm@10.8.2",
+    "prisma": {
+        "schema": "packages/db/prisma/schema.prisma"
+    },
     "workspaces": [
         "apps/*",
         "packages/*"
