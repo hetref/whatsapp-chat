@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Campaign report · WaChat</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.5 system-ui,sans-serif;color:#18352e;background:#f6f7f4;margin:0}
+main{max-width:1020px;margin:5vh auto;padding:0 5% 48px}header{border-bottom:1px solid #ccd6cf;padding:0 0 16px}
+small{letter-spacing:.08em;text-transform:uppercase;font-weight:700;color:#306751}
+h1{font-size:clamp(28px,5vw,46px);letter-spacing:-.045em;margin:4px 0 0}h2{font-size:19px;margin:28px 0 10px}
+p{color:#50665e;font-size:14px;margin:8px 0}dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(145px,44%),1fr));gap:10px;margin:0}
+dl div{background:white;border:1px solid #dce4de;border-radius:12px;padding:14px}
+dt{color:#51645e;font-size:14px}dd{font-variant-numeric:tabular-nums;font-size:30px;font-weight:600;margin:0}
+#summary div{color:white;background:#214f40}#summary dt{color:#d6eee0}footer{margin-top:24px}
+</style></head>
+<body><main><header><small>WaChat · Read-only report</small><h1>Campaign activity</h1>
+<p id="update" role="status">Loading report…</p></header>
+<article hidden><h2 id="stage"></h2><dl id="summary"></dl>
+<h2>Initial message</h2><dl id="delivery"></dl>
+<h2>Responses</h2><dl id="responses"></dl>
+<h2>WhatsApp Flow</h2><dl id="flows"></dl>
+<footer><p>Counts are per distinct phone. Sent includes delivered and read. Each button counts a phone once, even if the person later changed their mind. Only clicks linked to a message count.</p>
+<p>Completed means the initial queue has finished. Replies and submissions can still arrive. Awaiting receipt includes unconfirmed requests. Flow delivery does not prove the form was opened.</p></footer></article>
+</main><script src="/campaign-report.js"></script></body></html>

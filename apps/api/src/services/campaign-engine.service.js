@@ -512,6 +512,7 @@ export async function handleCampaignInboundEvent({
                             messageId,
                             contextMessageId,
                             attribution: contextMessageId ? 'exact' : 'inferred',
+                            templateContext: Boolean(contextMessageId && contextMessageId === recipient.outboundMessageId),
                             buttonText,
                             buttonPayload,
                             buttonId,

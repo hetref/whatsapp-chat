@@ -94,3 +94,30 @@ export function workbookAudience(phones: unknown[][], links: unknown[][], summar
   if (!rows.length) throw Error("No phone records match the selected workbook batch.");
   return rows;
 }
+export const simpleColumns = ["student_name", "phone_number", "alternate_phone"];
+
+export function simpleWorkbookAudience(table: unknown[][]) {
+  const [headers, ...data] = table;
+  if (
+    !headers ||
+    headers.length !== 3 ||
+    simpleColumns.some((key, i) => key !== String(headers[i]).trim().toLowerCase())
+  )
+    throw Error("Use student_name, phone_number, alternate_phone in that order on one sheet.");
+  return data.map((values, i) => {
+    const [name, main, alt] = simpleColumns.map((_, j) => String(values[j] ?? "").trim());
+    if (!phoneDigits(main) || (!/^(n\/?a|-)?$/i.test(alt) && !phoneDigits(alt)))
+      throw Error("Check the phone numbers in row " + (i + 2) + ". Keep missing alternates blank.");
+    return { student_name: /^(n\/?a|-)$/i.test(name) ? "" : name, phone_number: main, alternate_phone: alt };
+  });
+}
+
+// Operator-confirmed evidence is bound to each number, never inferred from a student or sibling.
+export function reviewedAudience<
+  T extends { phoneNumber: string; evidence: string; confirmed: boolean; excluded: boolean; shared: boolean },
+>(rows: T[], references: Record<string, string>) {
+  return rows.map((row) => {
+    const proof = references[row.phoneNumber]?.trim();
+    return !proof || row.excluded ? row : { ...row, evidence: proof, confirmed: true };
+  });
+}

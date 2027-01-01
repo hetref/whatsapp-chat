@@ -1,7 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { expandAudience, workbookAudience } from "@/lib/campaigns/audience";
+import {
+  expandAudience,
+  workbookAudience,
+  simpleWorkbookAudience,
+  simpleColumns,
+  reviewedAudience,
+} from "@/lib/campaigns/audience";
 import { normalizeButton } from "@repo/db/campaign";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -110,7 +116,7 @@ function replacePreviewVars(
 
 const STEPS = [
   { id: 1, title: "Template", subtitle: "Pick approved message", icon: FileText },
-  { id: 2, title: "Audience", subtitle: "CSV & variable map", icon: Users },
+  { id: 2, title: "Audience", subtitle: "Contacts & variable map", icon: Users },
   { id: 3, title: "Rules & Flow", subtitle: "Automate responses", icon: GitBranch },
   { id: 4, title: "Launch", subtitle: "Review & send", icon: Rocket },
 ];
@@ -161,6 +167,7 @@ export default function NewCampaignPage() {
   const [perMessageDelayMs, setPerMessageDelayMs] = useState(2000);
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [scheduledAt, setScheduledAt] = useState("");
+  const requestId = useRef("");
   const [submitting, setSubmitting] = useState(false);
 
   const loadTemplatesAndFlows = useCallback(async () => {
@@ -171,6 +178,9 @@ export default function NewCampaignPage() {
         fetch("/api/flows", { cache: "no-store" }),
       ]);
       const tplJson = await tplRes.json().catch(() => ({}));
+      if (!tplRes.ok || !flowRes.ok) {
+        toast("Could not load both approved templates and published Flows. Check your account setup.", "error");
+      }
       const rawTpls: WhatsAppTemplate[] = Array.isArray(tplJson?.data)
         ? tplJson.data
         : Array.isArray(tplJson?.templates)
@@ -232,21 +242,24 @@ export default function NewCampaignPage() {
   // Auto-seed branching rules whenever the user picks a template
   const handleSelectTemplate = (tpl: WhatsAppTemplate) => {
     setSelectedTemplate(tpl);
+    setProofs({});
+    setPermissionRef("");
     setMediaUrl("");
     setMediaId("");
-    setBodyFallbacks({});
+    const useStudent =
+      csvHeaders.includes("student_name") &&
+      tpl.components?.some((c) => c.type === "BODY" && c.text?.includes("{{1}}"));
+    setBodyFallbacks(useStudent ? { "1": "your child" } : {});
     setHeaderFallbacks({});
     setHeaderVarMap({});
-    setBodyVarMap({});
+    setBodyVarMap(useStudent ? { "1": "student_name" } : {});
 
     const tplButtons =
       tpl.components?.find((c) => c.type?.toUpperCase() === "BUTTONS")?.buttons ||
       tpl.formatted_components?.buttons ||
       [];
     const negLabels = new Set(["not interested", "not now", "no", "stop", "unsubscribe"]);
-    const declineBtn = tplButtons.find(
-      (b) => b.type === "QUICK_REPLY" && negLabels.has(normalizeButton(b.text)),
-    );
+    const declineBtn = tplButtons.find((b) => b.type === "QUICK_REPLY" && negLabels.has(normalizeButton(b.text)));
 
     setRules([
       {
@@ -274,7 +287,14 @@ export default function NewCampaignPage() {
     () => expandAudience(rawCsvRows, phoneColumn, alternate, nameColumn),
     [rawCsvRows, phoneColumn, alternate, nameColumn],
   );
-  const audienceRows = audience.people;
+  const [permissionRef, setPermissionRef] = useState("");
+  const [proofs, setProofs] = useState<Record<string, string>>({});
+  const simple =
+    csvHeaders.length === 3 &&
+    simpleColumns.every((key, i) => csvHeaders[i] === key) &&
+    phoneColumn === "phone_number" &&
+    alternate === "alternate_phone";
+  const audienceRows = simple ? reviewedAudience(audience.people, proofs) : audience.people;
   const invalidAudienceCount = audience.invalid;
   const sampleRow = audienceRows[0] || null;
   const [blocked, setBlocked] = useState<string[]>([]);
@@ -284,11 +304,11 @@ export default function NewCampaignPage() {
     let current = true;
     setChecked(false);
     setLive(false);
-    if (audienceRows.length)
+    if (audience.people.length)
       fetch("/api/campaigns/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phones: audienceRows.map((r) => r.phoneNumber) }),
+        body: JSON.stringify({ phones: audience.people.map((r) => r.phoneNumber) }),
       })
         .then(async (res) => {
           if (!res.ok) throw Error();
@@ -307,42 +327,52 @@ export default function NewCampaignPage() {
     return () => {
       current = false;
     };
-  }, [audienceRows]);
+  }, [audience.people]);
   const eligible = (r: (typeof audienceRows)[number]) =>
     checked && !r.excluded && !blocked.includes(r.phoneNumber) && !!r.evidence && (!r.shared || r.confirmed);
   const validAudience = audienceRows.filter(eligible);
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setProofs({});
+    setPermissionRef("");
+    setRawCsvRows([]);
+    setCsvHeaders([]);
     try {
       let rows: Record<string, string>[];
       let headers: string[];
       if (file.name.toLowerCase().endsWith(".xlsx")) {
-        const read = (await import("read-excel-file")).default;
-        rows = workbookAudience(
-          await read(file, { sheet: "Recipients" }),
-          await read(file, { sheet: "Links" }),
-          await read(file, { sheet: "Summary" }),
-        );
+        const { default: read, readSheetNames } = await import("read-excel-file");
+        const sheets = await readSheetNames(file);
+        rows =
+          sheets.length === 1
+            ? simpleWorkbookAudience(await read(file))
+            : workbookAudience(
+                await read(file, { sheet: "Recipients" }),
+                await read(file, { sheet: "Links" }),
+                await read(file, { sheet: "Summary" }),
+              );
         headers = Object.keys(rows[0]);
       } else {
         ({ rows, headers } = parseCsvText(await file.text()));
       }
-      if (!rows.length || new Set(headers).size !== headers.length) throw Error("Use one table with unique column names.");
+      if (!rows.length || new Set(headers).size !== headers.length)
+        throw Error("Use one table with unique column names.");
       const alt = headers.find((h) => /alternate|secondary/i.test(h) && !/consent|evidence|id|status/i.test(h)) || "";
-      const main = headers.find((h) => h !== alt && /phone_number|mobile|whatsapp|main.*91|^phone$/i.test(h)) || headers[0];
+      const main =
+        headers.find((h) => h !== alt && /phone_number|mobile|whatsapp|main.*91|^phone$/i.test(h)) || headers[0];
       setAlternate(alt);
       setPhoneColumn(main);
       setCsvHeaders(headers);
       setRawCsvRows(rows);
       setNameColumn(headers.find((h) => /parent.*name|contact.*name/i.test(h)) || "");
       setBodyVarMap(
-        headers.includes("student_name") && templateMeta?.bodyVars.includes("1")
-          ? { "1": "student_name" }
-          : {},
+        headers.includes("student_name") && templateMeta?.bodyVars.includes("1") ? { "1": "student_name" } : {},
       );
       setHeaderVarMap({});
-      setBodyFallbacks({});
+      setBodyFallbacks(
+        headers.includes("student_name") && templateMeta?.bodyVars.includes("1") ? { "1": "your child" } : {},
+      );
       setHeaderFallbacks({});
       toast("Loaded " + rows.length + " records for review", "success");
     } catch (err) {
@@ -384,8 +414,7 @@ export default function NewCampaignPage() {
   };
 
   const handleDownloadSampleCsv = () => {
-    const csv =
-      "student_id,school,phone_number,alternate_phone,consent,evidence,alternate_consent,alternate_evidence,review\r\n";
+    const csv = "student_name,phone_number,alternate_phone\r\n";
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -419,7 +448,10 @@ export default function NewCampaignPage() {
         (b) => b.type === "QUICK_REPLY" && negLabels.has(normalizeButton(b.text)),
       );
       if (!hasInterested || !hasDecline) {
-        toast("Select a template with Interested and a decline quick reply (e.g. Not Interested or Not Now).", "warning");
+        toast(
+          "Select a template with Interested and a decline quick reply (e.g. Not Interested or Not Now).",
+          "warning",
+        );
         return false;
       }
       if (templateMeta.requiresMedia && !mediaUrl.trim() && !mediaId.trim()) {
@@ -490,13 +522,17 @@ export default function NewCampaignPage() {
     if (
       mode === "launch" &&
       !window.confirm(
-        "Confirm live " + (scheduleEnabled ? "schedule" : "launch") + " for the first wave of up to 25 eligible phones?",
+        "Confirm live " +
+          (scheduleEnabled ? "schedule" : "launch") +
+          " for the first wave of up to 25 eligible phones?",
       )
     )
       return;
     setSubmitting(true);
     try {
+      requestId.current ||= crypto.randomUUID();
       const payload = {
+        requestId: requestId.current,
         name: name.trim(),
         description: description.trim() || null,
         templateName: selectedTemplate.name,
@@ -547,11 +583,13 @@ export default function NewCampaignPage() {
 
       const campaignId = json.data?.id;
       toast(
-        mode === "draft"
-          ? "Campaign saved as draft"
-          : scheduleEnabled
-            ? "Campaign scheduled!"
-            : "Campaign launched! Sending in background.",
+        json.existing
+          ? "Opening the existing campaign. Check its current status before continuing."
+          : mode === "draft"
+            ? "Campaign saved as draft"
+            : scheduleEnabled
+              ? "Campaign scheduled!"
+              : "Campaign launched! Sending in background.",
         "success",
       );
       router.push(campaignId ? `/protected/campaigns/${campaignId}` : "/protected/campaigns");
@@ -706,7 +744,9 @@ export default function NewCampaignPage() {
                           tpl.formatted_components?.buttons?.length ||
                           0;
                         const body =
-                          tpl.components?.find((c) => c.type === "BODY")?.text || tpl.formatted_components?.body?.text || "";
+                          tpl.components?.find((c) => c.type === "BODY")?.text ||
+                          tpl.formatted_components?.body?.text ||
+                          "";
                         return (
                           <button
                             key={tpl.id}
@@ -728,7 +768,10 @@ export default function NewCampaignPage() {
                                 {tpl.category}
                               </Badge>
                               {btnCount > 0 && (
-                                <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-800 border-amber-200">
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px] bg-amber-50 text-amber-800 border-amber-200"
+                                >
                                   {btnCount} button{btnCount === 1 ? "" : "s"}
                                 </Badge>
                               )}
@@ -775,9 +818,8 @@ export default function NewCampaignPage() {
                   <div>
                     <h2 className="font-semibold text-base">Import students and phones</h2>
                     <p className="text-xs text-stone-500">
-                      Use the cleaned XLSX or a CSV with separate main and alternate numbers. Select a batch in Summary C23
-                      before importing, or leave it blank to review all phones. Only verified phones with evidence can enter
-                      a wave.
+                      Upload one sheet with student_name, phone_number and alternate_phone. Leave missing alternates
+                      blank. Importing previews the numbers and checks opt-outs. Nothing is saved or sent.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -954,7 +996,9 @@ export default function NewCampaignPage() {
                       <span className="font-semibold">
                         {audienceRows.length} unique phones · {audience.repeats} repeats · {audience.shared} shared ·{" "}
                         {checked ? blocked.length + " suppressed" : "Checking opt-outs"} ·
-                        <span className="text-emerald-700 dark:text-emerald-400">{validAudience.length} valid</span>
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          {validAudience.length} eligible · {audienceRows.length - validAudience.length} held
+                        </span>
                         {invalidAudienceCount > 0 && (
                           <span className="text-red-600 ml-2">
                             {invalidAudienceCount} invalid. Correct the source before continuing.
@@ -974,10 +1018,55 @@ export default function NewCampaignPage() {
                         Clear all
                       </button>
                     </div>
-                    <p className="text-xs text-stone-500">
-                      CSV consent requires Verified and an evidence reference for each phone. Set review to Confirmed for
-                      shared numbers. Held phones remain in the audit report.
-                    </p>
+                    {simple ? (
+                      <div className="space-y-2 rounded-xl border p-3 text-xs">
+                        <p>
+                          Enter a dated permission record reference, then check the numbers it covers. Verify all
+                          student links for shared phones. Unchecked numbers stay on hold.
+                        </p>
+                        <Input
+                          value={permissionRef}
+                          maxLength={300}
+                          onChange={(e) => setPermissionRef(e.target.value)}
+                          placeholder="Opt-in record reference"
+                          aria-label="Opt-in record reference"
+                        />
+                        <div className="flex gap-2 flex-wrap">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={!checked || !permissionRef.trim()}
+                            onClick={() => {
+                              const targets = audienceRows.filter(
+                                (r) => !r.shared && !r.excluded && !blocked.includes(r.phoneNumber) && !r.evidence,
+                              );
+                              if (
+                                targets.length &&
+                                window.confirm(
+                                  "Does this record document marketing opt-in for all " +
+                                    targets.length +
+                                    " remaining non-shared numbers, including alternates?",
+                                )
+                              ) {
+                                setProofs((prev) => ({
+                                  ...prev,
+                                  ...Object.fromEntries(targets.map((r) => [r.phoneNumber, permissionRef.trim()])),
+                                }));
+                              }
+                            }}
+                          >
+                            Confirm all non-shared phones
+                          </Button>
+                          <Button size="sm" variant="outline" onClick={() => setProofs({})}>
+                            Clear confirmations
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-stone-500">
+                        Only verified numbers with evidence and reviewed shared links are eligible.
+                      </p>
+                    )}
                     {audience.invalidRows.map((row) => (
                       <p key={row.id} className="text-xs text-red-600">
                         {row.links[0].source} needs a valid number
@@ -1008,10 +1097,28 @@ export default function NewCampaignPage() {
                                 </td>
                               ))}
                               <td className="p-2.5">
+                                {simple && checked && !blocked.includes(r.phoneNumber) && !r.excluded && (
+                                  <label className="block">
+                                    <input
+                                      type="checkbox"
+                                      checked={!!proofs[r.phoneNumber]}
+                                      disabled={!permissionRef.trim() && !proofs[r.phoneNumber]}
+                                      onChange={(e) =>
+                                        setProofs({
+                                          ...proofs,
+                                          [r.phoneNumber]: e.target.checked ? permissionRef.trim() : "",
+                                        })
+                                      }
+                                    />
+                                    {r.shared ? " Confirm all shared links" : " Confirm opt-in"} {proofs[r.phoneNumber]}
+                                  </label>
+                                )}
                                 {eligible(r) ? (
-                                  <span className="text-emerald-600 font-medium">Valid</span>
+                                  <span className="text-emerald-600 font-medium">Eligible</span>
                                 ) : (
-                                  <span className="text-red-600 font-medium">Held</span>
+                                  <span className="text-red-600 font-medium">
+                                    {blocked.includes(r.phoneNumber) ? "Opted out" : "Held"}
+                                  </span>
                                 )}
                               </td>
                             </tr>
@@ -1030,8 +1137,8 @@ export default function NewCampaignPage() {
                 <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-5 space-y-4">
                   <h2 className="font-semibold text-base">Interested replies</h2>
                   <p className="text-sm">
-                    An Interested tap on the campaign message queues one Flow. Not Interested, other buttons and text replies
-                    are recorded without a follow-up.
+                    An Interested tap on the campaign message queues one Flow. {rules[1]?.triggerValue || "Not Now"},
+                    other buttons and text replies are recorded without a follow-up.
                   </p>
                   {rules.slice(0, 1).map((rule, idx) => (
                     <div key={idx}>
@@ -1251,8 +1358,8 @@ export default function NewCampaignPage() {
                     />
                   )}
                   <p className="text-[11px] text-stone-500">
-                    Each wave needs approval. The first wave contains up to 25 phones, the second up to 50, then up to 100. A
-                    batch is a smaller group within a wave. Missing quality or capacity data pauses sending.
+                    Each wave needs approval. The first wave contains up to 25 phones, the second up to 50, then up to
+                    100. A batch is a smaller group within a wave. Missing quality or capacity data pauses sending.
                   </p>
                 </div>
 
@@ -1260,7 +1367,7 @@ export default function NewCampaignPage() {
                   <Button
                     type="button"
                     variant="outline"
-                    disabled={submitting}
+                    disabled={submitting || !validAudience.length}
                     onClick={() => void handleSubmit("draft")}
                     className="gap-1.5 rounded-xl"
                   >

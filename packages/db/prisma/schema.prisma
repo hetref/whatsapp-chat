@@ -565,7 +565,18 @@ enum CampaignOutcome {
 }
 
 /// A generalized WhatsApp campaign with per-recipient variable mapping, branching rules, and funnel analytics.
+model CampaignReportLink {
+  campaignId String @id @map("campaign_id") @db.Uuid
+  tokenHash String @unique @map("token_hash")
+  expiresAt DateTime @map("expires_at")
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@map("campaign_report_links")
+}
+
 model Campaign {
+  reportLink CampaignReportLink?
+  requestKey String? @unique @map("request_key")
   id                 String         @id @default(uuid()) @db.Uuid
   userId             String         @map("user_id") @db.Text
   name               String         @db.VarChar(120)

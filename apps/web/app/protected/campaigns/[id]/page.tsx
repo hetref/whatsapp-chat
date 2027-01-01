@@ -82,6 +82,34 @@ const OUTCOME_BADGE: Record<string, { label: string; className: string }> = {
 export default function CampaignAnalyticsPage() {
   const params = useParams<{ id: string }>();
   const campaignId = params.id;
+  const [reportLink, setReportLink] = useState("");
+  const [linkBusy, setLinkBusy] = useState(false);
+  async function manageLink(action: "create" | "revoke") {
+    if (
+      !window.confirm(
+        action === "create"
+          ? "Replace any previous link? Anyone with the new link can see aggregate counts for seven days."
+          : "Revoke the current client link?",
+      )
+    )
+      return;
+    setLinkBusy(true);
+    try {
+      const response = await fetch("/api/campaigns/" + campaignId + "/report-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      setReportLink(data.token ? location.origin + "/campaign-report.html#" + data.token : "");
+      toast(data.token ? "Report link created. Share it privately." : "Report link revoked.", "success");
+    } catch {
+      toast("Could not confirm the link change. Check your connection.", "error");
+    } finally {
+      setLinkBusy(false);
+    }
+  }
 
   const [analytics, setAnalytics] = useState<CampaignAnalyticsData | null>(null);
   const [recipients, setRecipients] = useState<CampaignRecipientItem[]>([]);
@@ -153,8 +181,7 @@ export default function CampaignAnalyticsPage() {
   }, [campaignId, loadAnalytics, loadRecipients]);
 
   const needsDispatch = Boolean(
-    analytics?.campaign.live &&
-      (analytics.campaign.status === "SENDING" || (analytics.funnel?.flowQueued ?? 0) > 0),
+    analytics?.campaign.live && (analytics.campaign.status === "SENDING" || (analytics.funnel?.flowQueued ?? 0) > 0),
   );
 
   useEffect(() => {
@@ -255,7 +282,13 @@ export default function CampaignAnalyticsPage() {
     if (!analytics) return [];
     const o = analytics.outcomes;
     const total =
-      o.formSubmitted + o.interestedWarm + o.interestedDropped + o.notInterested + o.repliedOther + o.noReply + o.failed;
+      o.formSubmitted +
+      o.interestedWarm +
+      o.interestedDropped +
+      o.notInterested +
+      o.repliedOther +
+      o.noReply +
+      o.failed;
     const pct = (n: number) => (total > 0 ? Math.round((n / total) * 1000) / 10 : 0);
     return [
       {
@@ -358,7 +391,9 @@ export default function CampaignAnalyticsPage() {
               )}
             </div>
             <p className="text-xs text-stone-500 mt-1 flex items-center gap-2 flex-wrap">
-              <span className="font-mono bg-stone-100 dark:bg-stone-900 px-2 py-0.5 rounded">{campaign.templateName}</span>
+              <span className="font-mono bg-stone-100 dark:bg-stone-900 px-2 py-0.5 rounded">
+                {campaign.templateName}
+              </span>
               <span>Drop-off cutoff: {campaign.followUpDelayHours}h</span>
               {campaign.webhookUrl && <span>· Webhook connected</span>}
             </p>
@@ -383,7 +418,8 @@ export default function CampaignAnalyticsPage() {
                 onClick={() => void handleLifecycleAction("launch")}
                 className="gap-1.5 rounded-xl bg-[#2D583F] hover:bg-[#234631] text-white"
               >
-                <Play className="size-4" /> {campaign.wavePending ? "Release wave " + campaign.wave : "Finish wave review"}
+                <Play className="size-4" />{" "}
+                {campaign.wavePending ? "Release wave " + campaign.wave : "Finish wave review"}
               </Button>
             )}
             {funnel.failed > 0 && (
@@ -408,6 +444,26 @@ export default function CampaignAnalyticsPage() {
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="font-semibold">Client report</span>
+          <Button variant="outline" size="sm" disabled={linkBusy} onClick={() => void manageLink("create")}>
+            Create 7-day link
+          </Button>
+          <Button variant="ghost" size="sm" disabled={linkBusy} onClick={() => void manageLink("revoke")}>
+            Revoke link
+          </Button>
+          <span className="text-xs text-stone-500">Counts only. Creating a link replaces the previous one.</span>
+          {reportLink && (
+            <input
+              aria-label="Private client link"
+              readOnly
+              value={reportLink}
+              onFocus={(e) => e.target.select()}
+              className="w-full rounded-lg border p-2 text-xs"
+            />
+          )}
+        </div>
+
         {/* KPI Cards */}
         <section className="rounded-2xl border border-stone-200 dark:border-stone-800 p-5 space-y-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -415,7 +471,10 @@ export default function CampaignAnalyticsPage() {
             <h2 className="font-semibold">
               Wave {campaign.wave} · {campaign.wavePending} pending
             </h2>
-            <a className="underline underline-offset-4" href={"/api/campaigns/" + campaign.id + "/export?view=students"}>
+            <a
+              className="underline underline-offset-4"
+              href={"/api/campaigns/" + campaign.id + "/export?view=students"}
+            >
               Download student coverage
             </a>
           </div>
@@ -471,7 +530,9 @@ export default function CampaignAnalyticsPage() {
               <Eye className="size-3.5 text-indigo-500" />
             </div>
             <p className="text-2xl font-bold mt-1">{funnel.read}</p>
-            <p className="text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">{rates.readRate}% of delivered</p>
+            <p className="text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">
+              {rates.readRate}% of delivered
+            </p>
           </div>
 
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-4">
@@ -510,7 +571,9 @@ export default function CampaignAnalyticsPage() {
           <div className="rounded-2xl border border-stone-200/80 dark:border-stone-800 bg-white dark:bg-[#131915] p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="font-semibold text-sm">Conversion Funnel (Cumulative)</h2>
-              <span className="text-[11px] text-stone-500">Med submit: {formatDuration(timing.medianTimeToSubmitSec)}</span>
+              <span className="text-[11px] text-stone-500">
+                Med submit: {formatDuration(timing.medianTimeToSubmitSec)}
+              </span>
             </div>
             <div className="space-y-3">
               {[
@@ -816,7 +879,13 @@ export default function CampaignAnalyticsPage() {
                             >
                               Timeline
                             </Button>
-                            <Button asChild variant="ghost" size="icon" className="h-7 w-7 rounded-lg" title="Open Chat">
+                            <Button
+                              asChild
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 rounded-lg"
+                              title="Open Chat"
+                            >
                               <Link href={`/protected?phone=${r.phoneNumber.replace(/\D/g, "")}`}>
                                 <MessageSquare className="size-3.5 text-[#5F7C65]" />
                               </Link>

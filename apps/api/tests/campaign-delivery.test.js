@@ -16,7 +16,11 @@ test('exact button matching rejects negative substrings and unrelated quick repl
         );
     assert.equal(matchCampaignRule(rules, { kind: 'button', buttonText: 'Very interested' }), null);
     assert.equal(
-        matchCampaignRule(rules, { kind: 'button', buttonText: 'Interested', buttonPayload: 'not_interested' }),
+        matchCampaignRule(rules, {
+            kind: 'button',
+            buttonText: 'Interested',
+            buttonPayload: 'not_interested',
+        }),
         rules[1],
     );
 });
@@ -24,7 +28,10 @@ test('exact button matching rejects negative substrings and unrelated quick repl
 test('both roles, duplicates, conflicting consent and a four-student shared phone', () => {
     assert.equal(phoneDigits('NA'), '');
     assert.equal(phoneDigits('9999xxx999999'), '');
-    const links = ['a', 'b', 'c', 'd'].map((studentId, i) => ({ studentId, role: i < 2 ? 'Main' : 'Alternate' }));
+    const links = ['a', 'b', 'c', 'd'].map((studentId, i) => ({
+        studentId,
+        role: i < 2 ? 'Main' : 'Alternate',
+    }));
     const result = prepareAudience(
         links.map((link, i) => ({
             phoneNumber: i ? '9000000000' : '+91 90000 00000',
@@ -90,6 +97,9 @@ test(
                 const req = { method: 'POST', url, headers: {}, betterAuthSession: { userId: owner }, body };
                 const res = {
                     statusCode: 200,
+                    set() {
+                        return this;
+                    },
                     status(code) {
                         this.statusCode = code;
                         return this;
@@ -139,13 +149,18 @@ test(
             name: 'demo',
             components: [
                 {
+                    type: 'BODY',
+                    text: 'Does {{1}} need support? We give {{1}} attention. A batch for {{1}}?',
+                },
+                {
                     type: 'BUTTONS',
-                    buttons: ['Interested', 'Not Interested'].map((text) => ({ text, type: 'QUICK_REPLY' })),
+                    buttons: ['Interested', 'Not Now'].map((text) => ({ text, type: 'QUICK_REPLY' })),
                 },
             ],
         };
         const payload = {
             name: 'Offline',
+            variableMapping: { body: { 1: 'student_name' }, fallbacks: { body: { 1: 'your child' } } },
             templateName: 'demo',
             templateSnapshot: template,
             templateCategory: 'MARKETING',
@@ -160,20 +175,26 @@ test(
                 },
                 {
                     triggerType: 'BUTTON_CLICK',
-                    triggerValue: 'Not Interested',
+                    triggerValue: 'Not Now',
                     outcomeLabel: 'NOT_INTERESTED',
                     actionType: 'NO_ACTION',
                 },
             ],
             recipients: phones.map((phoneNumber, i) => ({
                 phoneNumber,
+                customFields: { student_name: i === 0 ? 'Demo' : '' },
                 evidence: i === 31 ? '' : 'evidence',
                 links: [{ studentId: 'student' + Math.floor(i / 2), role: i % 2 ? 'Alternate' : 'Main' }],
             })),
         };
         assert.equal((await api('/', { ...payload, launchNow: true })).code, 409);
         assert.equal((await api('/', { ...payload, rules: [] })).code, 400);
-        const draft = await api('/', payload);
+        const requestId = randomUUID();
+        const draft = await api('/', { ...payload, requestId });
+        const replay = await api('/', { ...payload, requestId, launchNow: true });
+        assert.equal(replay.existing, true);
+        assert.equal(replay.data.id, draft.data.id);
+        assert.equal(replay.data.status, 'DRAFT');
         assert.equal(draft.code, 201);
         const id = draft.data.id;
         assert.equal(draft.data.recipientsSummary.eligible, 31);
@@ -186,6 +207,8 @@ test(
         const get = (i) => db.campaignRecipient.findUnique({ where: { id: records[i].id } });
         assert.equal(records[0].deliveryStatus, 'SKIPPED');
         assert.equal(records[26].wave, 2);
+        assert.deepEqual(records[1].variables.body, { 1: 'Demo' });
+        assert.deepEqual(records[2].variables.body, { 1: 'your child' });
         const release = async () => {
             await db.campaign.update({
                 where: { id },
@@ -228,7 +251,9 @@ test(
             await drainInbox();
         };
         await event({
-            statuses: [{ id: one.outboundMessageId, status: 'read', timestamp: Math.floor(Date.now() / 1000) }],
+            statuses: [
+                { id: one.outboundMessageId, status: 'read', timestamp: Math.floor(Date.now() / 1000) },
+            ],
         });
         await status({ messageId: one.outboundMessageId, status: 'sent' });
         assert.equal((await get(1)).deliveryStatus, 'READ');
@@ -249,7 +274,7 @@ test(
                     type: 'button',
                     context: { id: one.outboundMessageId },
                     from: one.phoneNumber,
-                    button: { text: 'Not Interested', payload: 'Interested' },
+                    button: { text: 'Not Now', payload: 'Interested' },
                     timestamp: Math.floor(Date.now() / 1000),
                 },
             ],
@@ -286,6 +311,7 @@ test(
             interactive: { nfm_reply: { response_json: JSON.stringify({ flow_token: sent.flowToken }) } },
         });
         await event({ messages: [terminal(one.phoneNumber)] });
+        await event({ messages: [terminal(two.phoneNumber)] });
         assert.equal((await get(2)).flowSubmissionId, null);
         await db.campaignInbox.create({
             data: {
@@ -302,10 +328,18 @@ test(
         });
         await drainInbox();
         await event({ messages: [terminal(two.phoneNumber)] });
+        const completion = terminal(two.phoneNumber);
+        completion.interactive.nfm_reply.response_json = JSON.stringify({
+            flow_token: sent.flowToken,
+            grade: '10',
+            interest: '',
+        });
+        await event({ messages: [completion] });
         const submission = await db.whatsAppFlowSubmission.findUniqueOrThrow({
             where: { whatsappMessageId: 'campaign_' + two.id },
         });
         assert.equal(submission.responseData.interest, 'synthetic');
+        assert.equal(submission.responseData.grade, '10');
         assert.equal(
             await db.campaignEvent.count({ where: { recipientId: two.id, eventType: 'FLOW_SUBMITTED' } }),
             1,
@@ -321,8 +355,32 @@ test(
         assert.equal((await submit(args)).duplicate, true);
         assert.equal((await get(2)).outcome, 'FORM_SUBMITTED');
         await click(one, 'Interested', { timestamp: Date.now() + 1000 });
-        await click(one, 'Not Interested', { timestamp: Date.now() + 2000 });
+        await click(one, 'Not Now', { timestamp: Date.now() + 2000 });
         assert.equal((await get(1)).flowStatus, 'CANCELLED');
+        await t.test('client report has distinct clicks, one submission and no recipient data', async () => {
+            const url = '/' + id + '/report-link';
+            assert.equal((await api(url, { action: 'create' }, randomUUID())).code, 404);
+            const read = (token) => api('/client-report', { token }, null);
+            assert.equal((await read('bad')).code, 404);
+            const first = await api(url, { action: 'create' });
+            const view = await read(first.token);
+            assert.equal(view.interested, 2);
+            assert.equal(view.declined, 1);
+            assert.equal(view.submitted, 1);
+            assert.equal(view.flowsDelivered, 1);
+            assert(!JSON.stringify(view).includes(one.phoneNumber));
+            assert(Object.values(view).every((v) => ['number', 'string'].includes(typeof v)));
+            const second = await api(url, { action: 'create' });
+            assert.equal((await read(first.token)).code, 404);
+            await db.campaignReportLink.update({
+                where: { campaignId: id },
+                data: { expiresAt: new Date(0) },
+            });
+            assert.equal((await read(second.token)).code, 404);
+            const third = await api(url, { action: 'create' });
+            await api(url, { action: 'revoke' });
+            assert.equal((await read(third.token)).code, 404);
+        });
         const opt = '/' + id + '/recipients/' + records[3].id + '/suppress';
         assert.equal((await api(opt, {}, randomUUID())).code, 404);
         await api(opt, {});
@@ -364,7 +422,13 @@ test(
             data: {
                 deliveryStatus: 'SENDING',
                 history: {
-                    create: { senderId, kind: 'TEMPLATE', state: 'SENDING', number: 1, createdAt: new Date(0) },
+                    create: {
+                        senderId,
+                        kind: 'TEMPLATE',
+                        state: 'SENDING',
+                        number: 1,
+                        createdAt: new Date(0),
+                    },
                 },
             },
         });
@@ -433,6 +497,7 @@ test(
         assert.equal((await get(27)).deliveryStatus, 'HELD');
         assert.equal((await campaign()).status, 'PAUSED');
         const settings = await db.userSettings.findUnique({ where: { id: userId } });
+        let flowState = 'PUBLISHED';
         let quality = 'GREEN',
             tier = 'TIER_250';
         const denied = globalThis.fetch;
@@ -442,31 +507,42 @@ test(
             return {
                 ok: true,
                 json: async () =>
-                    url.includes('quality_rating')
-                        ? { quality_rating: quality, status: 'CONNECTED' }
-                        : url.includes('message_templates')
-                          ? {
-                                data: [
-                                    {
-                                        ...template,
-                                        language: 'en',
-                                        category: 'MARKETING',
-                                        quality_score: { score: 'GREEN' },
-                                        status: 'APPROVED',
-                                    },
-                                ],
-                            }
-                          : { whatsapp_business_manager_messaging_limit: tier },
+                    url.includes(flow.metaFlowId)
+                        ? { id: flow.metaFlowId, status: flowState }
+                        : url.includes('quality_rating')
+                          ? { quality_rating: quality, status: 'CONNECTED' }
+                          : url.includes('message_templates')
+                            ? {
+                                  data: [
+                                      {
+                                          ...template,
+                                          language: 'en',
+                                          category: 'MARKETING',
+                                          quality_score: { score: 'GREEN' },
+                                          status: 'APPROVED',
+                                      },
+                                  ],
+                              }
+                            : { whatsapp_business_manager_messaging_limit: tier },
             };
         };
         try {
             const c = await campaign();
             assert.equal((await inspectHealth(c, settings)).ok, true);
+            flowState = 'DEPRECATED';
+            assert.equal((await inspectHealth(c, settings)).ok, false);
+            flowState = 'PUBLISHED';
+            assert.equal(
+                (await inspectHealth({ ...c, templateSnapshot: { ...template, components: [] } }, settings))
+                    .ok,
+                false,
+            );
             quality = 'YELLOW';
             assert.equal((await inspectHealth(c, settings)).ok, false);
             quality = 'GREEN';
             tier = 'UNKNOWN';
             assert.equal((await inspectHealth(c, settings)).ok, false);
+            assert.equal((await inspectHealth(c, settings, true)).ok, true);
         } finally {
             globalThis.fetch = denied;
         }
@@ -514,7 +590,10 @@ test(
                     }
                     assert.equal(messages.length - before, 1181);
                     assert.equal(new Set(messages.slice(before)).size, 1181);
-                    assert.equal(await db.campaignAttempt.count({ where: { recipient: { campaignId } } }), 1181);
+                    assert.equal(
+                        await db.campaignAttempt.count({ where: { recipient: { campaignId } } }),
+                        1181,
+                    );
                     const check = await getCampaignAnalytics(userId, campaignId);
                     assert.equal(check.coverage.students, 692);
                     assert.equal(check.funnel.outstanding, 1181);

@@ -3,6 +3,7 @@ import { getSessionCookie } from "better-auth/cookies";
 
 // Public paths that do not require authentication
 const publicPaths = [
+  "/api/campaigns/client-report",
   "/",
   "/sign-in",
   "/sign-up",

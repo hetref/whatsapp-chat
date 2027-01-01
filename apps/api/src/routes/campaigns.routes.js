@@ -1,11 +1,17 @@
 import { Router } from 'express';
 import { prisma } from '@repo/db';
 import { cleanPhoneNumber, extractTemplateVariables } from '../services/whatsapp-sender.service.js';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { normalizeButton, prepareAudience, placement } from '@repo/db/campaign';
 import { resolveBetterAuthSession } from '../middleware/better-auth.js';
 import { suppressPhone } from '../services/campaign-engine.service.js';
-import { liveEnabled, inspectHealth, retryable, drainInbox, runCampaignBurst } from '../services/campaign-dispatcher.service.js';
+import {
+    liveEnabled,
+    inspectHealth,
+    retryable,
+    drainInbox,
+    runCampaignBurst,
+} from '../services/campaign-dispatcher.service.js';
 import {
     getCampaignAnalytics,
     getCampaignSummaryStats,
@@ -15,6 +21,81 @@ import { publishRealtimeCampaignUpdate } from '../services/realtime.service.js';
 
 const router = Router();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const reportHash = (token) => createHash('sha256').update(token).digest('hex');
+
+// A bearer link grants read-only counts. Never serialize campaign, recipient or event objects here.
+router.post('/client-report', async (req, res, next) => {
+    try {
+        res.set('Cache-Control', 'private, no-store');
+        const token = req.body?.token;
+        if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return res.sendStatus(404);
+        const link = await prisma.campaignReportLink.findUnique({
+            where: { tokenHash: reportHash(token) },
+            select: { campaignId: true, expiresAt: true },
+        });
+        if (!link || link.expiresAt <= new Date()) return res.sendStatus(404);
+        const campaign = await prisma.campaign.findUnique({
+            where: { id: link.campaignId },
+            select: {
+                status: true,
+                wave: true,
+                recipients: {
+                    select: {
+                        deliveryStatus: true,
+                        flowStatus: true,
+                        flowSubmittedAt: true,
+                        firstReplyAt: true,
+                    },
+                },
+                events: {
+                    where: { eventType: 'BUTTON_CLICKED' },
+                    select: { recipientId: true, payload: true },
+                },
+            },
+        });
+        if (!campaign) return res.sendStatus(404);
+        const yes = new Set(),
+            no = new Set();
+        for (const { recipientId, payload } of campaign.events) {
+            if (payload.attribution !== 'exact' || payload.templateContext === false) continue;
+            const labels = [payload.buttonText, payload.buttonPayload, payload.buttonId]
+                .map(normalizeButton)
+                .filter(Boolean);
+            if (labels.some((label) => NEGATIVE_BUTTON_LABELS.has(label))) no.add(recipientId);
+            else if (labels[0] === 'interested') yes.add(recipientId);
+        }
+        const count = (field, ...states) =>
+            campaign.recipients.filter((r) => states.includes(r[field])).length;
+        const template = (...states) => count('deliveryStatus', ...states);
+        const flow = (...states) => count('flowStatus', ...states);
+        return res.json({
+            status: campaign.status,
+            wave: campaign.wave,
+            updated: new Date().toISOString(),
+            phones: campaign.recipients.length,
+            skipped: template('SKIPPED'),
+            queued: template('PENDING', 'SENDING'),
+            awaiting: template('ACCEPTED', 'HELD', 'UNCONFIRMED'),
+            sent: template('SENT', 'DELIVERED', 'READ'),
+            delivered: template('DELIVERED', 'READ'),
+            read: template('READ'),
+            failed: template('FAILED'),
+            replies: campaign.recipients.filter((r) => r.firstReplyAt).length,
+            interested: yes.size,
+            declined: no.size,
+            flowsQueued: flow('QUEUED', 'SENDING'),
+            flowsAwaiting: flow('ACCEPTED', 'HELD', 'UNCONFIRMED'),
+            flowsSent: flow('SENT', 'DELIVERED', 'READ'),
+            flowsDelivered: flow('DELIVERED', 'READ'),
+            flowsRead: flow('READ'),
+            flowsStopped: flow('FAILED', 'CANCELLED', 'SKIPPED'),
+            submitted: campaign.recipients.filter((r) => r.flowSubmittedAt).length,
+        });
+    } catch (err) {
+        next(err);
+    }
+});
 
 router.use(async (req, res, next) => {
     try {
@@ -26,6 +107,36 @@ router.use(async (req, res, next) => {
         next(err);
     }
 });
+router.post('/:id/report-link', async (req, res, next) => {
+    try {
+        res.set('Cache-Control', 'private, no-store');
+        const campaignId = req.params.id;
+        if (
+            !UUID_RE.test(campaignId) ||
+            !(await prisma.campaign.findFirst({
+                where: { id: campaignId, userId: req.campaignOwner },
+                select: { id: true },
+            }))
+        )
+            return res.sendStatus(404);
+        if (req.body?.action === 'revoke') {
+            await prisma.campaignReportLink.deleteMany({ where: { campaignId } });
+            return res.json({ revoked: true });
+        }
+        if (req.body?.action !== 'create') return res.sendStatus(400);
+        const token = randomBytes(32).toString('hex');
+        const data = { tokenHash: reportHash(token), expiresAt: new Date(Date.now() + 7 * 86400000) };
+        await prisma.campaignReportLink.upsert({
+            where: { campaignId },
+            create: { campaignId, ...data },
+            update: data,
+        });
+        return res.json({ token, expiresAt: data.expiresAt });
+    } catch (err) {
+        next(err);
+    }
+});
+
 function getUserId(req) {
     return req.campaignOwner;
 }
@@ -60,7 +171,9 @@ function resolveRecipientVariables(row, templateData, variableMapping) {
         const nums = extractTemplateVariables(text);
         const sectionMap = map[sectionName] && typeof map[sectionName] === 'object' ? map[sectionName] : {};
         const sectionFallback =
-            fallbacks[sectionName] && typeof fallbacks[sectionName] === 'object' ? fallbacks[sectionName] : {};
+            fallbacks[sectionName] && typeof fallbacks[sectionName] === 'object'
+                ? fallbacks[sectionName]
+                : {};
         const out = {};
 
         for (const n of nums) {
@@ -115,7 +228,9 @@ function normalizeRulesInput(rules) {
                 name: r.name ? String(r.name).trim().slice(0, 120) : null,
                 triggerType,
                 triggerValue:
-                    r.triggerValue !== undefined && r.triggerValue !== null ? String(r.triggerValue).trim() : null,
+                    r.triggerValue !== undefined && r.triggerValue !== null
+                        ? String(r.triggerValue).trim()
+                        : null,
                 outcomeLabel,
                 actionType,
                 actionConfig: r.actionConfig && typeof r.actionConfig === 'object' ? r.actionConfig : {},
@@ -142,7 +257,8 @@ function normalizeRecipientsInput(recipients, templateSnapshot, variableMapping)
         }
         seen.add(phoneNumber);
 
-        const customFields = raw?.customFields && typeof raw.customFields === 'object' ? raw.customFields : {};
+        const customFields =
+            raw?.customFields && typeof raw.customFields === 'object' ? raw.customFields : {};
         const contactName =
             raw?.contactName ||
             raw?.name ||
@@ -276,6 +392,14 @@ router.post('/', async (req, res, next) => {
         const userId = getUserId(req, res);
         if (!userId) return;
 
+        if (req.body?.requestId && !UUID_RE.test(req.body.requestId)) return res.sendStatus(400);
+        const requestKey = req.body?.requestId ? userId + ':' + req.body.requestId : null;
+        const existing = () =>
+            prisma.campaign.findUnique({ where: { requestKey }, select: { id: true, status: true } });
+        if (requestKey) {
+            const data = await existing();
+            if (data) return res.json({ existing: true, success: true, data });
+        }
         const {
             name,
             description = null,
@@ -346,7 +470,9 @@ router.post('/', async (req, res, next) => {
         }
 
         if (initialStatus !== 'DRAFT' && (!liveEnabled() || req.body.confirmWave !== 1))
-            return res.status(409).json({ error: 'Live dispatch disabled or wave not confirmed. Save a draft.' });
+            return res
+                .status(409)
+                .json({ error: 'Live dispatch disabled or wave not confirmed. Save a draft.' });
         const blocked = new Set(
             (await prisma.campaignSuppression.findMany({ where: { userId } })).map((x) => x.phone),
         );
@@ -399,55 +525,67 @@ router.post('/', async (req, res, next) => {
         if (initialStatus !== 'DRAFT' && !eligible)
             return res.status(400).json({ error: 'No eligible recipients.' });
         const liveSettings =
-            initialStatus === 'DRAFT' ? null : await prisma.userSettings.findUnique({ where: { id: userId } });
+            initialStatus === 'DRAFT'
+                ? null
+                : await prisma.userSettings.findUnique({ where: { id: userId } });
         if (initialStatus !== 'DRAFT' && !liveSettings?.phoneNumberId)
             return res.status(409).json({ error: 'Configure the sender first.' });
-        const campaign = await prisma.$transaction(
-            async (db) => {
-                const created = await db.campaign.create({
-                    data: {
-                        userId,
-                        name: String(name).trim().slice(0, 120),
-                        description: description ? String(description).trim().slice(0, 1000) : null,
-                        status: initialStatus,
-                        senderId: liveSettings?.phoneNumberId,
-                        interestOnly,
-                        purpose: String(templateCategory || 'marketing'),
-                        templateName: String(templateName).trim(),
-                        templateLanguage: String(templateLanguage || 'en_US').slice(0, 32),
-                        templateCategory: templateCategory ? String(templateCategory).slice(0, 32) : null,
-                        templateSnapshot,
-                        variableMapping:
-                            variableMapping && typeof variableMapping === 'object' ? variableMapping : {},
-                        mediaUrl: mediaUrl ? String(mediaUrl).trim() : null,
-                        mediaId: mediaId ? String(mediaId).trim() : null,
-                        batchSize: size,
-                        batchDelaySec: Math.max(0, Math.min(300, Number(batchDelaySec) || 3)),
-                        perMessageDelayMs: Math.max(100, Math.min(10000, Number(perMessageDelayMs) || 350)),
-                        followUpDelayHours: Math.max(1, Math.min(168, Number(followUpDelayHours) || 24)),
-                        webhookUrl: webhookUrl ? String(webhookUrl).trim() : null,
-                        webhookSecret: webhookSecret ? String(webhookSecret).trim() : null,
-                        pushAlertsEnabled: Boolean(pushAlertsEnabled),
-                        emailAlertsEnabled: Boolean(emailAlertsEnabled),
-                        scheduledAt: parsedSchedule,
-                        startedAt: initialStatus === 'SENDING' ? new Date() : null,
-                        rules: {
-                            create: normalizedRules,
+        const campaign = await prisma
+            .$transaction(
+                async (db) => {
+                    const created = await db.campaign.create({
+                        data: {
+                            userId,
+                            name: String(name).trim().slice(0, 120),
+                            description: description ? String(description).trim().slice(0, 1000) : null,
+                            status: initialStatus,
+                            requestKey,
+                            senderId: liveSettings?.phoneNumberId,
+                            interestOnly,
+                            purpose: String(templateCategory || 'marketing'),
+                            templateName: String(templateName).trim(),
+                            templateLanguage: String(templateLanguage || 'en_US').slice(0, 32),
+                            templateCategory: templateCategory ? String(templateCategory).slice(0, 32) : null,
+                            templateSnapshot,
+                            variableMapping:
+                                variableMapping && typeof variableMapping === 'object' ? variableMapping : {},
+                            mediaUrl: mediaUrl ? String(mediaUrl).trim() : null,
+                            mediaId: mediaId ? String(mediaId).trim() : null,
+                            batchSize: size,
+                            batchDelaySec: Math.max(0, Math.min(300, Number(batchDelaySec) || 3)),
+                            perMessageDelayMs: Math.max(
+                                100,
+                                Math.min(10000, Number(perMessageDelayMs) || 350),
+                            ),
+                            followUpDelayHours: Math.max(1, Math.min(168, Number(followUpDelayHours) || 24)),
+                            webhookUrl: webhookUrl ? String(webhookUrl).trim() : null,
+                            webhookSecret: webhookSecret ? String(webhookSecret).trim() : null,
+                            pushAlertsEnabled: Boolean(pushAlertsEnabled),
+                            emailAlertsEnabled: Boolean(emailAlertsEnabled),
+                            scheduledAt: parsedSchedule,
+                            startedAt: initialStatus === 'SENDING' ? new Date() : null,
+                            rules: {
+                                create: normalizedRules,
+                            },
                         },
-                    },
-                    include: {
-                        rules: { orderBy: { priority: 'asc' } },
-                    },
-                });
+                        include: {
+                            rules: { orderBy: { priority: 'asc' } },
+                        },
+                    });
 
-                await db.campaignRecipient.createMany({
-                    data: rows.map((r) => ({ ...r, campaignId: created.id })),
-                });
-                if (links.length) await db.campaignStudentLink.createMany({ data: links });
-                return created;
-            },
-            { timeout: 30000 },
-        );
+                    await db.campaignRecipient.createMany({
+                        data: rows.map((r) => ({ ...r, campaignId: created.id })),
+                    });
+                    if (links.length) await db.campaignStudentLink.createMany({ data: links });
+                    return created;
+                },
+                { timeout: 30000 },
+            )
+            .catch(async (error) => {
+                if (requestKey && error.code === 'P2002' && (await existing())) return null;
+                throw error;
+            });
+        if (!campaign) return res.json({ existing: true, success: true, data: await existing() });
 
         let latestCampaign = campaign;
         if (initialStatus === 'SENDING') {
@@ -457,7 +595,10 @@ router.post('/', async (req, res, next) => {
                     latestCampaign = { ...campaign, ...afterBurst };
                 }
             } catch (dispatchErr) {
-                console.error('[Campaign POST] Initial dispatch failed:', dispatchErr?.message || dispatchErr);
+                console.error(
+                    '[Campaign POST] Initial dispatch failed:',
+                    dispatchErr?.message || dispatchErr,
+                );
             }
         }
 
@@ -704,7 +845,12 @@ router.post('/:id/launch', async (req, res, next) => {
         if (!['DRAFT', 'PAUSED'].includes(campaign.status) || req.body?.confirmWave !== campaign.wave) {
             return res.status(409).json({ error: 'Refresh and confirm the current wave first.' });
         }
-        const issue = await validateFlow(userId, campaign.rules, campaign.interestOnly, campaign.templateSnapshot);
+        const issue = await validateFlow(
+            userId,
+            campaign.rules,
+            campaign.interestOnly,
+            campaign.templateSnapshot,
+        );
         if (issue) return res.status(400).json({ error: issue });
         const settings = await prisma.userSettings.findUnique({ where: { id: userId } });
         await drainInbox().catch((e) => console.error('[Campaign Launch] drainInbox failed:', e.message));
@@ -837,7 +983,11 @@ router.post('/:id/retry-failed', async (req, res, next) => {
         if (!userId) return;
         const id = req.params.id;
         const count = await prisma.$transaction(async (db) => {
-            if (!(await db.campaign.findFirst({ where: { id, userId, status: { in: ['COMPLETED', 'PAUSED'] } } })))
+            if (
+                !(await db.campaign.findFirst({
+                    where: { id, userId, status: { in: ['COMPLETED', 'PAUSED'] } },
+                }))
+            )
                 return 0;
             const first = await db.campaignRecipient.findFirst({
                 where: { campaignId: id, ...retryable },
@@ -907,7 +1057,9 @@ router.delete('/:id', async (req, res, next) => {
             where: { id, userId, status: { in: ['DRAFT', 'CANCELLED', 'SCHEDULED'] }, startedAt: null },
         });
         if (!deleted.count)
-            return res.status(409).json({ error: 'Campaigns with dispatch history are retained for tracking.' });
+            return res
+                .status(409)
+                .json({ error: 'Campaigns with dispatch history are retained for tracking.' });
         res.json({ success: true });
     } catch (error) {
         next(error);

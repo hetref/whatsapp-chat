@@ -24,10 +24,22 @@ export const liveEnabled = () =>
     Boolean(process.env.META_APP_SECRET || process.env.WHATSAPP_APP_SECRET);
 const fail = (reason) => ({ ok: false, reason, checkedAt: new Date().toISOString() });
 
-export async function inspectHealth(c, s) {
+function templateShape(components) {
+    return JSON.stringify(
+        components.map((part) => [
+            part.type,
+            part.format,
+            part.text,
+            part.buttons?.map((b) => [b.type, b.text, b.url, b.phone_number]),
+        ]),
+    );
+}
+
+export async function inspectHealth(c, s, responding = false) {
     if (!s?.phoneNumberId || !s.businessAccountId || !s.accessToken || !s.webhookVerified)
         return fail('Verify sender settings and webhook first.');
-    if (c.senderId && c.senderId !== s.phoneNumberId) return fail('The sender changed. Review this campaign.');
+    if (c.senderId && c.senderId !== s.phoneNumberId)
+        return fail('The sender changed. Review this campaign.');
     const read = async (path) => {
         const response = await fetch('https://graph.facebook.com/' + s.apiVersion + '/' + path, {
             headers: { Authorization: 'Bearer ' + s.accessToken },
@@ -37,24 +49,56 @@ export async function inspectHealth(c, s) {
         return response.json();
     };
     try {
-        const [phone, waba, templates] = await Promise.all([
+        const rule = await prisma.campaignRule.findFirst({
+            where: { campaignId: c.id, actionType: 'SEND_FLOW', isActive: true },
+        });
+        const config = rule?.actionConfig;
+        if (!config?.flowId || !config.metaFlowId) return fail('Verify the selected Flow.');
+        const local = await prisma.whatsAppFlow.findFirst({
+            where: {
+                id: config.flowId,
+                userId: c.userId,
+                metaFlowId: config.metaFlowId,
+                status: 'PUBLISHED',
+            },
+            select: { businessAccountId: true },
+        });
+        if (!local || (local.businessAccountId && local.businessAccountId !== s.businessAccountId))
+            return fail('The published Flow must belong to the sending account.');
+        const [phone, remoteFlow, waba, templates] = await Promise.all([
             read(s.phoneNumberId + '?fields=status,quality_rating'),
-            read(s.businessAccountId + '?fields=whatsapp_business_manager_messaging_limit'),
-            read(
-                s.businessAccountId +
-                    '/message_templates?fields=id,status,name,category,language,quality_score&name=' +
-                    encodeURIComponent(c.templateName),
-            ),
+            read(encodeURIComponent(config.metaFlowId) + '?fields=id,status'),
+            responding
+                ? null
+                : read(s.businessAccountId + '?fields=whatsapp_business_manager_messaging_limit'),
+            responding
+                ? null
+                : read(
+                      s.businessAccountId +
+                          '/message_templates?fields=id,status,name,category,language,quality_score,components&name=' +
+                          encodeURIComponent(c.templateName),
+                  ),
         ]);
+        if (phone.status !== 'CONNECTED' || phone.quality_rating !== 'GREEN')
+            return fail('Phone quality or connection needs review.');
+        if (remoteFlow?.status !== 'PUBLISHED' || String(remoteFlow.id) !== String(config.metaFlowId))
+            return fail('Meta has not confirmed this Flow is published.');
+        // A requested reply is in the customer service window. No new template is being sent.
+        if (responding) return { ok: true, checkedAt: new Date().toISOString() };
         const tpl = templates.data.find(
             (t) =>
                 t.name === c.templateName &&
                 t.language === c.templateLanguage &&
                 String(t.id) === String(c.templateSnapshot.id),
         );
-        if (phone.status !== 'CONNECTED' || phone.quality_rating !== 'GREEN')
-            return fail('Phone quality or connection needs review.');
-        const templateQuality = String(tpl?.quality_score?.score || tpl?.quality_score || 'UNKNOWN').toUpperCase();
+        if (
+            !tpl?.components ||
+            templateShape(tpl.components) !== templateShape(c.templateSnapshot.components)
+        )
+            return fail('The approved template changed. Review the message and buttons before sending.');
+        const templateQuality = String(
+            tpl?.quality_score?.score || tpl?.quality_score || 'UNKNOWN',
+        ).toUpperCase();
         if (
             !tpl ||
             tpl.status !== 'APPROVED' ||
@@ -161,21 +205,34 @@ async function linkSubmission(senderId, token, data, submittedAt, message) {
     const answers = Object.fromEntries(
         Object.entries(data).filter(([k]) => !['flow_token', 'flowToken'].includes(k)),
     );
+    // An empty completion can arrive before the encrypted endpoint data. Never count it alone.
+    if (!Object.values(answers).some((value) => value != null && String(value).trim())) {
+        if (r.flowSubmissionId) return { duplicate: true };
+        return null;
+    }
     const contactName = r.contact.customName || r.contact.whatsappName;
-    const submission = await prisma.whatsAppFlowSubmission.upsert({
-        where: { whatsappMessageId },
-        create: {
-            flowId: flow.id,
-            userId,
-            contactId: r.contactId,
-            contactPhone: r.phoneNumber,
-            contactName,
-            whatsappMessageId,
-            contextMessageId: r.flowMessageId,
-            responseData: answers,
-            submittedAt,
-        },
-        update: Object.keys(answers).length ? { responseData: answers } : {},
+    const submission = await prisma.$transaction(async (db) => {
+        await db.$queryRaw`SELECT id FROM campaign_recipients WHERE id = ${r.id}::uuid FOR UPDATE`;
+        const prior = await db.whatsAppFlowSubmission.findUnique({
+            where: { whatsappMessageId },
+            select: { responseData: true },
+        });
+        const merged = { ...answers, ...prior?.responseData };
+        return db.whatsAppFlowSubmission.upsert({
+            where: { whatsappMessageId },
+            create: {
+                flowId: flow.id,
+                userId,
+                contactId: r.contactId,
+                contactPhone: r.phoneNumber,
+                contactName,
+                whatsappMessageId,
+                contextMessageId: r.flowMessageId,
+                responseData: answers,
+                submittedAt,
+            },
+            update: { responseData: merged },
+        });
     });
     const result = await handleCampaignFlowSubmission({
         userId,
@@ -209,7 +266,13 @@ async function processEvent({ payload: { message: m, status, exchange }, senderI
         const answers = JSON.parse(m.interactive.nfm_reply.response_json);
         const token = answers.flow_token || answers.flowToken;
         if (String(token).startsWith('cmp_'))
-            return linkSubmission(senderId, token, answers, new Date(Number(m.timestamp) * 1000 || Date.now()), m);
+            return linkSubmission(
+                senderId,
+                token,
+                answers,
+                new Date(Number(m.timestamp) * 1000 || Date.now()),
+                m,
+            );
     }
     if (status)
         return handleCampaignStatusEvent({
@@ -233,7 +296,9 @@ async function processEvent({ payload: { message: m, status, exchange }, senderI
     if (!contact) return null;
     const common = { userId, contactId: contact.id, messageId: m.id, contextMessageId: m.context?.id };
     if (m.interactive?.nfm_reply) {
-        const submission = await prisma.whatsAppFlowSubmission.findUnique({ where: { whatsappMessageId: m.id } });
+        const submission = await prisma.whatsAppFlowSubmission.findUnique({
+            where: { whatsappMessageId: m.id },
+        });
         if (!submission || submission.userId !== userId) return null;
         return handleCampaignFlowSubmission({
             ...common,
@@ -279,12 +344,8 @@ export async function drainInbox() {
         } catch (e) {
             error = String(e.message).slice(0, 250);
         }
-        const staleUnmatched =
-            error === 'Unmatched' && Date.now() - item.createdAt.getTime() > 120000;
-        const done =
-            !error ||
-            staleUnmatched ||
-            (error === 'Unmatched' ? item.tries >= 4 : item.tries >= 12);
+        const staleUnmatched = error === 'Unmatched' && Date.now() - item.createdAt.getTime() > 120000;
+        const done = !error || staleUnmatched || (error === 'Unmatched' ? item.tries >= 4 : item.tries >= 12);
         await prisma.campaignInbox.update({
             where: { key: item.key },
             data: {
@@ -429,7 +490,7 @@ async function dispatch(c, r, flow, transport) {
         cached.remaining > 0 &&
         Date.now() - Date.parse(cached.checkedAt) < 30000
             ? cached
-            : await transport.inspect(c, settings);
+            : await transport.inspect(c, settings, flow);
     if (!health.ok) {
         if (flow) {
             await prisma.campaignRecipient.updateMany({
@@ -461,7 +522,12 @@ async function dispatch(c, r, flow, transport) {
         config = rule?.actionConfig;
         if (config?.flowId)
             published = await prisma.whatsAppFlow.findFirst({
-                where: { id: config.flowId, userId: c.userId, status: 'PUBLISHED', metaFlowId: config.metaFlowId },
+                where: {
+                    id: config.flowId,
+                    userId: c.userId,
+                    status: 'PUBLISHED',
+                    metaFlowId: config.metaFlowId,
+                },
             });
         if (
             !published?.metaFlowId ||
@@ -561,7 +627,10 @@ async function dispatch(c, r, flow, transport) {
                     data: { state, code, detail },
                 });
                 await db.campaignRecipient.updateMany({
-                    where: { id: r.id, ...(flow ? { flowStatus: 'SENDING' } : { deliveryStatus: 'SENDING' }) },
+                    where: {
+                        id: r.id,
+                        ...(flow ? { flowStatus: 'SENDING' } : { deliveryStatus: 'SENDING' }),
+                    },
                     data: flow
                         ? { flowStatus: state }
                         : {
@@ -624,7 +693,8 @@ export async function processCampaignQueue(id, transport = realTransport) {
         if (r.nextAttemptAt && r.nextAttemptAt > now) return;
         return dispatch(c, r, false, transport);
     }
-    if (await prisma.campaignRecipient.count({ where: { campaignId: id, deliveryStatus: 'SENDING' } })) return;
+    if (await prisma.campaignRecipient.count({ where: { campaignId: id, deliveryStatus: 'SENDING' } }))
+        return;
     await prisma.campaign.updateMany({
         where: { id, status: 'SENDING', wave: c.wave },
         data: r
@@ -707,7 +777,9 @@ export async function campaignTick() {
             orderBy: { nextRunAt: 'asc' },
         });
         for (const c of due)
-            await processCampaignQueue(c.id).catch((e) => console.error('Campaign tick failed', c.id, e.message));
+            await processCampaignQueue(c.id).catch((e) =>
+                console.error('Campaign tick failed', c.id, e.message),
+            );
     } finally {
         busy = false;
     }
@@ -766,7 +838,10 @@ export async function runCampaignBurst(id, { maxMs = 9000, maxSteps = 20, transp
 
 export function startCampaignDispatcher() {
     if (!timer)
-        timer = setInterval(() => campaignTick().catch((e) => console.error('Campaign worker:', e.message)), 1000);
+        timer = setInterval(
+            () => campaignTick().catch((e) => console.error('Campaign worker:', e.message)),
+            1000,
+        );
     timer.unref();
 }
 export function stopCampaignDispatcher() {
